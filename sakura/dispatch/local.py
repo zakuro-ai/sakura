@@ -9,7 +9,7 @@ import sys
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
 if TYPE_CHECKING:
-    import sakura_wire as _native
+    from zak_core_rs import sakura_wire as _native
 
 from sakura.dispatch import signing
 from sakura.dispatch.base import Dispatcher, Future
@@ -23,7 +23,7 @@ def _worker_flow_args(flow_control: Optional["_native.FlowControl"]) -> list[str
     Empty for None or `FlowControl()` (quinn defaults), so the default spawn
     command is unchanged.
     """
-    if flow_control is None or flow_control.rtt_ms is None:
+    if flow_control is None or flow_control.rtt_ms is None or flow_control.bandwidth_bytes_per_s is None:
         return []
     return [
         "--rtt-ms", repr(float(flow_control.rtt_ms)),
@@ -60,9 +60,10 @@ class LocalDispatcher(Dispatcher):
             )
         # Lazy import: the native wire is only needed once a LocalDispatcher
         # is actually constructed, so `import sakura` works on installs
-        # without the Rust extension (e.g. the no-Rust CI job, pure-Python
-        # federation deployments).
-        import sakura_wire as _native
+        # without the compiled extension (e.g. pure-Python OSS / federation installs).
+        from sakura.wire._native import load_native
+
+        _native = load_native()
         self._supervisor = _native.WorkerSupervisor(shutdown_timeout_s=shutdown_timeout_s)
         # Random per-instance HMAC key, shared with the spawned worker only
         # via its subprocess environment, so the aux envelope on this

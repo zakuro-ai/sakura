@@ -1,6 +1,6 @@
 name: publish
 
-# Build the abi3 wheel matrix + sdist for a release tag and upload them to
+# Build the pure-Python wheel + sdist for a release tag and upload them to
 # PyPI, unless that version is already there.
 #
 # Triggers:
@@ -27,8 +27,6 @@ on:
     paths:
       - ".github/workflows/publish.yml"
       - "pyproject.toml"
-      - "Cargo.toml"
-      - "crates/**"
 
 permissions:
   contents: read
@@ -76,47 +74,8 @@ jobs:
             echo "publish=true" >> "$GITHUB_OUTPUT"
           fi
 
-  wheels:
-    name: ${{ matrix.target }}
-    needs: plan
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
-          - { os: ubuntu-latest, target: aarch64-unknown-linux-gnu }
-          - { os: macos-15, target: aarch64-apple-darwin }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc }
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
-        with:
-          ref: ${{ env.REF }}
-      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405  # v6
-        with:
-          python-version: "3.10"
-      - name: Build wheel
-        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b  # v1
-        env:
-          # ring's ARM asm needs __ARM_ARCH when cross-compiling aarch64 in
-          # maturin's manylinux image. Harmless on other targets.
-          CFLAGS_aarch64_unknown_linux_gnu: "-D__ARM_ARCH=8"
-        with:
-          target: ${{ matrix.target }}
-          args: --release --out dist --strip
-          manylinux: auto
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7
-        with:
-          name: wheel-${{ matrix.target }}
-          path: dist/*.whl
-      # Last step on purpose, after this job's own uploads: see the action.
-      - name: Cancel the rest of the run
-        if: failure()
-        uses: ./.github/actions/cancel-run-on-failure
-
-  sdist:
-    name: sdist
+  build:
+    name: Build wheel & sdist
     needs: plan
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -124,11 +83,13 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
         with:
           ref: ${{ env.REF }}
-      - name: Build sdist
-        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b  # v1
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405  # v6
         with:
-          command: sdist
-          args: --out dist
+          python-version: "3.12"
+      - name: Build wheel and sdist
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --wheel --sdist --outdir dist
       - name: The sdist ships the LICENSE its metadata declares
         # PyPI rejects an sdist whose License-File is missing from the
         # tarball (400). Catch that here, on PRs too, instead of at upload.
@@ -137,8 +98,8 @@ jobs:
             || { echo "::error::LICENSE is missing from the sdist"; tar tzf dist/*.tar.gz; exit 1; }
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7
         with:
-          name: sdist
-          path: dist/*.tar.gz
+          name: dist
+          path: dist/*
       # Last step on purpose, after this job's own uploads: see the action.
       - name: Cancel the rest of the run
         if: failure()
@@ -146,13 +107,13 @@ jobs:
 
   smoke:
     name: Install smoke test
-    needs: wheels
+    needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8
         with:
-          name: wheel-x86_64-unknown-linux-gnu
+          name: dist
           path: dist
       - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405  # v6
         with:
@@ -164,7 +125,7 @@ jobs:
 
   publish:
     name: Publish to PyPI
-    needs: [plan, wheels, sdist, smoke]
+    needs: [plan, build, smoke]
     if: needs.plan.outputs.publish == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -174,12 +135,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8
         with:
-          path: dist
-          pattern: "wheel-*"
-          merge-multiple: true
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8
-        with:
-          name: sdist
+          name: dist
           path: dist
       - run: ls -la dist/
       - name: Upload

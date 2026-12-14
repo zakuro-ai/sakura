@@ -73,7 +73,9 @@ def main(argv: list[str] | None = None) -> int:
     addr = args.listen[len("quic://"):]
     print_handshake = not args.no_handshake
 
-    import sakura_wire as _native
+    from sakura.wire._native import load_native
+
+    _native = load_native()
 
     flow_control = None
     if args.rtt_ms is not None:
