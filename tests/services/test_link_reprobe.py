@@ -279,7 +279,12 @@ def test_link_estimate_is_the_largest_bdp_link():
 
 @pytest.mark.wire
 def test_leader_plan_bdp_reaches_the_quic_window_config():
-    pytest.importorskip("sakura_wire")
+    from sakura.wire._native import load_native
+
+    try:
+        load_native()
+    except ImportError:
+        pytest.skip("zak-core-rs>=0.5.0 (sakura_wire) not installed")
     leader = Leader(model_fn=WideNet, port=_free_port(), expected=["a", "wan"],
                     codec="auto", shards=0, gap_s=GAP_S,
                     link_probe=lambda: {"a": _fast("a"), "wan": WAN})

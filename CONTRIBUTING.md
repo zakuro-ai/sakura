@@ -41,7 +41,7 @@ permissions performs steps 3–5; steps 1–2 can happen in a regular PR.
    ```
 4. **Let `publish.yml` run.** Pushing a `v*` tag (or publishing a GitHub
    Release) triggers [`.github/workflows/publish.yml`](.github/workflows/publish.yml),
-   which builds the wheel matrix + sdist via `maturin`, generates a CycloneDX
+   which builds the pure-Python wheel + sdist, generates a CycloneDX
    SBOM, attaches SLSA L3 provenance, and publishes to PyPI with the
    `PYPI_API_TOKEN` secret of the `release` environment (Trusted Publishing via
    OIDC is the fallback when that secret is unset). The SBOM is attached to the

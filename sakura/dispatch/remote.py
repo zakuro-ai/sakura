@@ -12,7 +12,7 @@ import numpy as np
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    import sakura_wire as _native
+    from zak_core_rs import sakura_wire as _native
 
 from sakura.dispatch import result_codec, signing
 from sakura.dispatch.base import Dispatcher, Future, Result
@@ -151,8 +151,10 @@ class RemoteDispatcher(Dispatcher):
         # this process never unpickles anything a worker sends (SAK-0016).
         self._allow_pickle_results = allow_pickle_results
         # Lazy import: native wire loads on first dispatcher construction so
-        # `import sakura` works without the Rust extension installed.
-        import sakura_wire as _native
+        # `import sakura` works without the compiled extension installed.
+        from sakura.wire._native import load_native
+
+        _native = load_native()
         tls = _native.TlsConfig(cert_der, server_name)
         self._dispatcher = _native.Dispatcher(uri, tls, flow_control=flow_control)
 

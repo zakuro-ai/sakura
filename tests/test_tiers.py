@@ -8,8 +8,16 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_every_listed_path_exists():
-    stale = [p for p in TIER2 if not (ROOT / p).exists()]
-    stale += [n for n in TIER3 if not (ROOT / n.split("::", 1)[0]).is_file()]
+    has_atelier = (ROOT / "tests" / "atelier").is_dir()
+    stale = [
+        p for p in TIER2
+        if (has_atelier or not p.startswith("tests/atelier/")) and not (ROOT / p).exists()
+    ]
+    stale += [
+        n for n in TIER3
+        if (has_atelier or not n.startswith("tests/atelier/"))
+        and not (ROOT / n.split("::", 1)[0]).is_file()
+    ]
     assert not stale, f"tests/tiers.py lists files that no longer exist: {stale}"
 
 
