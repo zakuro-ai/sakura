@@ -23,12 +23,7 @@ models/
 .coverage
 coverage.xml
 
-# Rust
-/target/
-**/*.rs.bk
-*.pdb
-
-# maturin
+# Build output
 /dist/
 *.so
 *.dylib

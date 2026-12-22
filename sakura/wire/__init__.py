@@ -1,28 +1,48 @@
-"""Thin Python wrapper around the maturin-built `sakura_wire` cdylib.
+"""Thin Python wrapper around the compiled ``sakura_wire`` extension.
 
-Plan 1 exposes:
-    - sakura.wire.Dispatcher, Future, Result, TlsConfig (re-exports)
-    - sakura.wire.FlowControl (re-export): QUIC flow-control windows (SAK-0010)
-    - sakura.wire.WorkerSupervisor (re-export)
+The native QUIC tensor codec and worker supervisor live in ``zak_core_rs.sakura_wire``
+(with fallback to a standalone ``sakura_wire`` extension when present).
+
+Exposes:
+    - sakura.wire.Dispatcher, Future, Result, TlsConfig (lazy re-exports)
+    - sakura.wire.FlowControl (lazy re-export): QUIC flow-control windows (SAK-0010)
+    - sakura.wire.WorkerSupervisor (lazy re-export)
+    - sakura.wire.load_native() — resolve the compiled extension module
     - sakura.wire.serve_echo() — used by sakura-worker daemon
-
-Plan 2 layers SakuraRuntime, Service, and the dispatcher abstractions
-on top of these primitives.
 """
 from __future__ import annotations
 
 from typing import Any
 
-import sakura_wire as _native
+from sakura.wire._native import load_native
 
-Dispatcher = _native.Dispatcher
-Future = _native.Future
-Result = _native.Result
-TlsConfig = _native.TlsConfig
-FlowControl = _native.FlowControl
-WorkerSupervisor = _native.WorkerSupervisor
+_EXPORTS = (
+    "Dispatcher",
+    "Future",
+    "Result",
+    "TlsConfig",
+    "FlowControl",
+    "WorkerSupervisor",
+    "__version__",
+)
 
-__version__ = _native.__version__
+__all__ = [
+    "Dispatcher",
+    "FlowControl",
+    "Future",
+    "Result",
+    "TlsConfig",
+    "WorkerSupervisor",
+    "__version__",
+    "load_native",
+    "serve_echo",
+]
+
+
+def __getattr__(name: str) -> Any:
+    if name in _EXPORTS:
+        return getattr(load_native(), name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def serve_echo(
@@ -40,6 +60,6 @@ def serve_echo(
     if not listen.startswith("quic://"):
         raise ValueError(f"--listen must be a quic:// URI, got: {listen}")
     addr = listen[len("quic://"):]
-    _native.run_echo_server(
+    load_native().run_echo_server(
         addr=addr, print_handshake=print_handshake, flow_control=flow_control
     )

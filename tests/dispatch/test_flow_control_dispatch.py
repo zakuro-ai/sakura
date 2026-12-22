@@ -12,7 +12,12 @@ import sys
 
 import pytest
 
-sakura_wire = pytest.importorskip("sakura_wire")
+from sakura.wire._native import load_native
+
+try:
+    sakura_wire = load_native()
+except ImportError:
+    pytest.skip("zak-core-rs>=0.5.0 (sakura_wire) not installed", allow_module_level=True)
 
 from sakura.dispatch.local import LocalDispatcher, _worker_flow_args
 from sakura.dispatch.remote import RemoteDispatcher
