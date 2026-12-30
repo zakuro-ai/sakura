@@ -8,8 +8,8 @@ Trigger modes:
   write. Checkpoint cost is per *write*, not per epoch, so on fast epochs a time budget
   bounds the overhead (and the work lost on a crash) independently of epoch length.
 
-`keep=N` retains only the N newest files this service wrote (older ones are deleted once
-their successors are fully written).
+`keep=N` retains the N most recent successfully saved epochs. Failed writes
+appear in `history` with `failed=True`, the epoch, path and exception type.
 
 `max_pending=K` (default 1) bounds in-flight writes: when K writes have not finished, a new
 trigger is *skipped* (recorded in ``history`` as ``reason="backpressure"``) instead of
@@ -24,6 +24,7 @@ block training. Default writer (when not supplied) uses torch.save.
 from __future__ import annotations
 
 import os
+import tempfile
 import time
 from typing import Any, Callable, Literal, Optional, Union
 
@@ -34,7 +35,12 @@ from sakura.service import BaseService
 
 def _torch_save_writer(state: Any, path: str) -> dict[str, Any]:
     import torch
-    torch.save(state, path)
+
+    # Publish only complete archives, even when replacing an existing epoch.
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(path)) as staging:
+        tmp = os.path.join(staging, os.path.basename(path))
+        torch.save(state, tmp)
+        os.replace(tmp, path)
     return {"path": str(path)}
 
 
@@ -74,10 +80,9 @@ class AsyncCheckpoint(BaseService):
             raise ValueError("max_pending must be >= 1")
         self._max_pending = int(max_pending)
         self._last_write_t: Optional[float] = None
-        self._submitted: list[tuple[Future, str]] = []
-        self._written: list[str] = []
+        self._written: dict[int, str] = {}
         self._history: list[dict[str, Any]] = []
-        self._pending: list[Future] = []
+        self._pending: list[tuple[Future, int, str]] = []
         self._best_metric: Optional[float] = None
         os.makedirs(self._dir, exist_ok=True)
         if every == "best" and metric is None:
@@ -102,27 +107,16 @@ class AsyncCheckpoint(BaseService):
         state = self._state_provider()
         try:
             fut = self._dispatcher.submit(self._writer, state, path)
-            self._last_write_t = time.monotonic()
-            self._pending.append(fut)
-            self._submitted.append((fut, path))
-            # Reap done.
-            self._reap_done()
         except BaseException as exc:  # noqa: BLE001
             self._history.append({"epoch": event.epoch, "skipped": True,
                                    "reason": type(exc).__name__})
+            return
+        self._last_write_t = time.monotonic()
+        self._pending.append((fut, event.epoch, path))
+        self._reap_done()
 
     def on_train_end(self, event: OnTrainEnd) -> None:
-        # Drain.
-        for fut in self._pending:
-            try:
-                r = fut.result()
-                v = r.value if hasattr(r, "value") else r
-                if isinstance(v, dict):
-                    self._history.append(v)
-            except BaseException:
-                pass
-        self._pending.clear()
-        self._rotate()
+        self._reap_done(wait=True)
 
     def _ext(self) -> str:
         return "pt" if self._format == "torch" else "safetensors"
@@ -153,35 +147,33 @@ class AsyncCheckpoint(BaseService):
             return False
         return False
 
-    def _reap_done(self) -> None:
-        still: list[Future] = []
-        for fut in self._pending:
-            if fut.done():
-                try:
-                    r = fut.result()
-                    v = r.value if hasattr(r, "value") else r
-                    if isinstance(v, dict):
-                        self._history.append(v)
-                except BaseException:
-                    pass
-            else:
-                still.append(fut)
+    def _reap_done(self, *, wait: bool = False) -> None:
+        still = []
+        for fut, epoch, path in self._pending:
+            if not wait and not fut.done():
+                still.append((fut, epoch, path))
+                continue
+            try:
+                result = fut.result()
+            except BaseException as exc:
+                self._history.append({
+                    "epoch": epoch, "path": path, "failed": True, "reason": type(exc).__name__,
+                })
+                continue
+            value = getattr(result, "value", result)
+            if isinstance(value, dict):
+                self._history.append(value)
+            if self._keep is not None:
+                self._written[epoch] = path
         self._pending = still
         self._rotate()
 
     def _rotate(self) -> None:
-        """Delete this service's oldest *completed* files beyond ``keep``."""
-        still: list[tuple[Future, str]] = []
-        for fut, path in self._submitted:
-            if fut.done():
-                self._written.append(path)
-            else:
-                still.append((fut, path))
-        self._submitted = still
+        """Writes can finish out of order. Evict by epoch, not completion time."""
         if self._keep is None:
             return
         while len(self._written) > self._keep:
-            old = self._written.pop(0)
+            old = self._written.pop(min(self._written))
             try:
                 os.remove(old)
             except OSError:

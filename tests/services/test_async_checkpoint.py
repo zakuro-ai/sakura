@@ -131,6 +131,88 @@ class TestKeepAndTimeCadence:
         svc.on_train_end(None)
         assert len(list(tmp_path.iterdir())) == 4
 
+    def test_failed_save_preserves_checkpoint_until_next_success(self, tmp_path):
+        import torch
+
+        state = {"step": 1}
+        svc = AsyncCheckpoint(
+            dir=str(tmp_path), dispatcher=InThreadDispatcher(),
+            state_provider=lambda: state, keep=1,
+        )
+        self._epoch_end(svc, 1)
+        state["callback"] = lambda: None  # torch.save cannot pickle a local function
+        self._epoch_end(svc, 2)
+
+        first = tmp_path / "epoch_0001.pt"
+        assert torch.load(first, weights_only=True) == {"step": 1}
+        assert list(tmp_path.iterdir()) == [first]
+        assert svc.history[-1]["failed"]
+        assert svc.history[-1]["epoch"] == 2
+
+        state = {"step": 3}
+        self._epoch_end(svc, 3)
+        assert not first.exists()
+        assert torch.load(tmp_path / "epoch_0003.pt", weights_only=True) == state
+
+    def test_failed_write_at_train_end_does_not_evict_previous_file(self, tmp_path):
+        from threading import Event
+
+        from sakura.dispatch.thread import ThreadDispatcher
+
+        gate = Event()
+        dispatcher = ThreadDispatcher()
+
+        def writer(state, path):
+            if path.endswith("0002.pt"):
+                gate.wait(5)
+                raise OSError("disk full")
+            with open(path, "wb") as f:
+                f.write(b"saved")
+            return {"path": path}
+
+        svc = AsyncCheckpoint(
+            dir=str(tmp_path), dispatcher=dispatcher,
+            state_provider=dict, writer=writer, keep=1,
+        )
+        try:
+            self._epoch_end(svc, 1)
+            dispatcher.submit(int).result(timeout=5)
+            self._epoch_end(svc, 2)
+            gate.set()
+            svc.on_train_end(None)
+        finally:
+            gate.set()
+            dispatcher.shutdown()
+        assert (tmp_path / "epoch_0001.pt").read_bytes() == b"saved"
+        assert svc.history[-1] == {
+            "epoch": 2, "path": str(tmp_path / "epoch_0002.pt"),
+            "failed": True, "reason": "OSError",
+        }
+
+    def test_late_write_does_not_replace_newer_epoch(self, tmp_path):
+        from concurrent.futures import Future
+        from unittest.mock import Mock
+
+        first, second = Future(), Future()
+        dispatcher = Mock()
+        dispatcher.submit.side_effect = [first, second]
+        svc = AsyncCheckpoint(
+            dir=str(tmp_path), dispatcher=dispatcher,
+            state_provider=dict, keep=1, max_pending=2,
+        )
+        self._epoch_end(svc, 1)
+        newer = tmp_path / "epoch_0002.pt"
+        newer.write_bytes(b"newer")
+        second.set_result({"path": str(newer)})
+        self._epoch_end(svc, 2)
+
+        older = tmp_path / "epoch_0001.pt"
+        older.write_bytes(b"older")
+        first.set_result({"path": str(older)})
+        svc.on_train_end(None)
+        assert not older.exists()
+        assert newer.read_bytes() == b"newer"
+
     def test_every_seconds_throttles_writes(self, tmp_path):
         svc = self._svc(tmp_path, every_seconds=3600, keep=None)
         for e in range(5):

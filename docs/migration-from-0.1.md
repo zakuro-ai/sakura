@@ -81,6 +81,9 @@ Notable changes:
   worker via `AsyncEval`, which receives a cloudpickled `eval_fn`. You decide
   inside `eval_fn` how to reconstruct/run the model.
 - `model_path` becomes `AsyncCheckpoint(dir=..., every="best")`.
+- `AsyncCheckpoint` retains the last three successfully saved epochs by default.
+  Check `rt.find("async_checkpoint").history` for entries with `failed=True`.
+  Each includes the epoch, file path and exception type (`reason`).
 - `trainer.history` becomes `async_eval.history`. `trainer.best_val_loss` is
   derivable from the same.
 

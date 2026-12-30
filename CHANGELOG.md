@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- `AsyncCheckpoint` now counts only successful saves toward `keep` and records
+  failed writes in its history. The default writer publishes each checkpoint
+  after `torch.save` finishes.
+
 ## 1.0.0
 
 v1.0 is a ground-up rewrite and a clean break from v0.1.x. Every public class
