@@ -155,15 +155,22 @@ def leave_one_out_targets(
     logits: Dict[str, torch.Tensor], recipients: List[str]
 ) -> Dict[str, Optional[torch.Tensor]]:
     """Ensemble target per recipient: mean of every *other* contributor's
-    logits. A recipient with no peer contribution gets None (no KL term)."""
-    out: Dict[str, Optional[torch.Tensor]] = {}
-    if not logits:
+    logits. A recipient with no peer contribution gets None (no KL term).
+    Contributors containing any non-finite (NaN/Inf) entries are excluded so
+    one corrupted upload cannot poison the ensemble."""
+    finite: Dict[str, torch.Tensor] = {}
+    for w, v in logits.items():
+        vf = v.float()
+        if bool(torch.isfinite(vf).all()):
+            finite[w] = vf
+    if not finite:
         return {w: None for w in recipients}
-    total = torch.stack([v.float() for v in logits.values()]).sum(0)
-    n = len(logits)
+    total = torch.stack(list(finite.values())).sum(0)
+    n = len(finite)
+    out: Dict[str, Optional[torch.Tensor]] = {}
     for w in recipients:
-        if w in logits:
-            out[w] = None if n < 2 else (total - logits[w].float()) / (n - 1)
+        if w in finite:
+            out[w] = None if n < 2 else (total - finite[w]) / (n - 1)
         else:
             out[w] = total / n
     return out
@@ -182,6 +189,12 @@ class _CDConn:
     arch: str = ""
     gen: int = 0
     lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+@dataclass
+class _GatherResult:
+    up_bytes: int = 0
+    logits: Optional[torch.Tensor] = None
 
 
 class CodistillLeader:
@@ -274,34 +287,45 @@ class CodistillLeader:
             threading.Thread(target=self._handshake, args=(s,), daemon=True).start()
 
     def _handshake(self, s: socket.socket) -> None:
+        registered = False
         try:
-            ftype, _, payload = recv_frame(s, time.monotonic() + IO_TIMEOUT)
-            if ftype != FT_CD_HELLO:
-                raise WireDead(f"expected CD_HELLO, got frame type {ftype}")
-            hello = json.loads(payload)
-            wid = hello["worker_id"]
-            if wid not in self.expected:
-                raise WireDead(f"unknown worker_id {wid!r} (expected {self.expected})")
-            ack = {
-                "round": self.round,
-                "probe_seed": self.probe_seed,
-                "probe_rows": self.rows,
-                "num_classes": self.classes,
-                "target_codec": self.target_codec,
-            }
-            send_frame(s, FT_CD_HELLO_ACK, self.round, json.dumps(ack).encode())
-        except (WireDead, ValueError, KeyError) as e:
-            log.warning("codistill handshake rejected: %s", e)
-            shutclose(s)
-            return
-        with self.lock:
-            old = self.conns.get(wid)
-            self.conns[wid] = _CDConn(
-                wid, s, str(hello.get("arch", "")), (old.gen + 1) if old else 0
-            )
-        if old is not None:
-            shutclose(old.sock)  # reconnect replaces the stale connection
-        log.info("codistill worker %s joined (arch=%s)", wid, hello.get("arch"))
+            try:
+                ftype, _, payload = recv_frame(s, time.monotonic() + IO_TIMEOUT)
+                if ftype != FT_CD_HELLO:
+                    raise WireDead(f"expected CD_HELLO, got frame type {ftype}")
+                hello = json.loads(payload)
+                if not isinstance(hello, dict):
+                    raise WireDead(
+                        f"expected JSON object in CD_HELLO, got {type(hello).__name__}"
+                    )
+                wid = hello["worker_id"]
+                if not isinstance(wid, str) or wid not in self.expected:
+                    raise WireDead(f"unknown worker_id {wid!r} (expected {self.expected})")
+                ack = {
+                    "round": self.round,
+                    "probe_seed": self.probe_seed,
+                    "probe_rows": self.rows,
+                    "num_classes": self.classes,
+                    "target_codec": self.target_codec,
+                }
+                send_frame(s, FT_CD_HELLO_ACK, self.round, json.dumps(ack).encode())
+            except (WireDead, ValueError, KeyError, TypeError, OSError) as e:
+                log.warning("codistill handshake rejected: %s", e)
+                return
+            with self.lock:
+                if self.stop.is_set():
+                    return
+                old = self.conns.get(wid)
+                self.conns[wid] = _CDConn(
+                    wid, s, str(hello.get("arch", "")), (old.gen + 1) if old else 0
+                )
+                registered = True
+            if old is not None:
+                shutclose(old.sock)  # reconnect replaces the stale connection
+            log.info("codistill worker %s joined (arch=%s)", wid, hello.get("arch"))
+        finally:
+            if not registered:
+                shutclose(s)
 
     def _drop(self, c: _CDConn, why: str) -> None:
         with self.lock:
@@ -329,8 +353,9 @@ class CodistillLeader:
         fresh: Dict[str, torch.Tensor] = {}
         up: Dict[str, int] = {}
         live: List[_CDConn] = []
+        results: List[_GatherResult] = [_GatherResult() for _ in conns]
 
-        def gather(c: _CDConn) -> None:
+        def gather(c: _CDConn, res: _GatherResult) -> None:
             with c.lock:
                 send_frame(c.sock, FT_CD_ROUND_BEGIN, rnd)
                 while True:
@@ -340,23 +365,36 @@ class CodistillLeader:
                     if ftype == FT_CD_BYE:
                         raise WireDead("worker said bye")
                     # a late answer to an earlier, timed-out round: skip it
-            up[c.worker_id] = _frame_bytes(len(payload))
             if payload:
                 if len(payload) != self.logit_bytes:
                     raise WireDead(f"logits size {len(payload)} != {self.logit_bytes}")
-                fresh[c.worker_id] = (
+                lg = (
                     torch.frombuffer(bytearray(payload), dtype=torch.float16)
                     .view(self.rows, self.classes)
                 )
+                if bool(torch.isfinite(lg).all()):
+                    res.logits = lg
+                else:
+                    log.warning(
+                        "codistill worker %s uploaded non-finite logits; skipping",
+                        c.worker_id,
+                    )
+            res.up_bytes = _frame_bytes(len(payload))
 
-        threads = [ExThread(gather, (c,), name=f"cd-up-{c.worker_id}") for c in conns]
+        threads = [
+            ExThread(gather, (c, res), name=f"cd-up-{c.worker_id}")
+            for c, res in zip(conns, results)
+        ]
         for t in threads:
             t.start()
-        for c, t in zip(conns, threads):
-            t.join(max(0.1, deadline - time.monotonic()))
+        for c, res, t in zip(conns, results, threads):
+            t.join(max(0.0, deadline - time.monotonic()))
             if t.is_alive() or t.exc is not None:
                 self._drop(c, repr(t.exc) if t.exc else "logit upload timed out")
             else:
+                up[c.worker_id] = res.up_bytes
+                if res.logits is not None:
+                    fresh[c.worker_id] = res.logits
                 live.append(c)
 
         for wid, lg in fresh.items():
@@ -364,19 +402,33 @@ class CodistillLeader:
         pool = {
             wid: lg
             for wid, (r, lg) in self.latest.items()
-            if rnd - r <= self.max_stale_rounds
+            if rnd - r <= self.max_stale_rounds and bool(torch.isfinite(lg).all())
         }
         targets = leave_one_out_targets(pool, [c.worker_id for c in live])
         down: Dict[str, int] = {}
-        for c in live:
-            body = encode_target(targets[c.worker_id], self.target_codec)
-            try:
+        if live:
+            send_bytes: List[int] = [0] * len(live)
+
+            def push(idx: int, c: _CDConn) -> None:
+                body = encode_target(targets[c.worker_id], self.target_codec)
                 with c.lock:
                     send_frame(c.sock, FT_CD_TARGET, rnd, body)
                 # ROUND_BEGIN header + target frame
-                down[c.worker_id] = HDR.size + _frame_bytes(len(body))
-            except WireDead as e:
-                self._drop(c, repr(e))
+                send_bytes[idx] = HDR.size + _frame_bytes(len(body))
+
+            send_deadline = time.monotonic() + self.round_timeout
+            send_threads = [
+                ExThread(push, (i, c), name=f"cd-down-{c.worker_id}")
+                for i, c in enumerate(live)
+            ]
+            for t in send_threads:
+                t.start()
+            for i, (c, t) in enumerate(zip(live, send_threads)):
+                t.join(max(0.0, send_deadline - time.monotonic()))
+                if t.is_alive() or t.exc is not None:
+                    self._drop(c, repr(t.exc) if t.exc else "target send timed out")
+                else:
+                    down[c.worker_id] = send_bytes[i]
         st = {
             "round": rnd,
             "participants": sorted(down),
@@ -445,19 +497,34 @@ class CodistillWorker:
         self._thread.start()
         return self
 
-    def _connect(self) -> None:
+    def _connect(self) -> Optional[socket.socket]:
         s = connect(self.host, self.port)
-        hello = {"worker_id": self.worker_id, "arch": self.arch}
-        send_frame(s, FT_CD_HELLO, 0, json.dumps(hello).encode())
-        ftype, _, payload = recv_frame(s, time.monotonic() + IO_TIMEOUT)
-        if ftype != FT_CD_HELLO_ACK:
+        try:
+            hello = {"worker_id": self.worker_id, "arch": self.arch}
+            send_frame(s, FT_CD_HELLO, 0, json.dumps(hello).encode())
+            ftype, _, payload = recv_frame(s, time.monotonic() + IO_TIMEOUT)
+            if ftype != FT_CD_HELLO_ACK:
+                raise WireDead(f"expected CD_HELLO_ACK, got frame type {ftype}")
+            ack = json.loads(payload)
+            if not isinstance(ack, dict):
+                raise WireDead(
+                    f"expected JSON object in CD_HELLO_ACK, got {type(ack).__name__}"
+                )
+            self.probe_seed = int(ack["probe_seed"])
+            self.probe_rows = int(ack["probe_rows"])
+            self.num_classes = int(ack["num_classes"])
+        except BaseException:
             shutclose(s)
-            raise WireDead(f"expected CD_HELLO_ACK, got frame type {ftype}")
-        ack = json.loads(payload)
-        self.probe_seed = int(ack["probe_seed"])
-        self.probe_rows = int(ack["probe_rows"])
-        self.num_classes = int(ack["num_classes"])
-        self._sock = s
+            raise
+        with self._lock:
+            if self._stop.is_set():
+                shutclose(s)
+                return None
+            old = self._sock
+            self._sock = s
+        if old is not None and old is not s:
+            shutclose(old)
+        return s
 
     def publish(self, logits: torch.Tensor) -> None:
         """Hand over this worker's latest probe logits (rows x classes)."""
@@ -482,34 +549,43 @@ class CodistillWorker:
 
     def close(self) -> None:
         self._stop.set()
-        s = self._sock
+        with self._lock:
+            s = self._sock
+            self._sock = None
         if s is not None:
             try:
                 with self._send_lock:
                     send_frame(s, FT_CD_BYE, 0)
-            except WireDead:
-                pass
+            except (WireDead, OSError) as e:
+                log.debug("codistill %s: BYE skipped on close: %s", self.worker_id, e)
         shutclose(s)
         if self._thread is not None:
             self._thread.join(timeout=5.0)
 
     def _run(self) -> None:
         while not self._stop.is_set():
+            s: Optional[socket.socket] = None
             try:
-                if self._sock is None:
-                    self._connect()
-                self._serve_rounds()
-            except (WireDead, OSError, ValueError) as e:
+                with self._lock:
+                    s = self._sock
+                if s is None:
+                    s = self._connect()
+                    if s is None:
+                        return
+                self._serve_rounds(s)
+            except (WireDead, OSError, ValueError, KeyError, TypeError) as e:
                 if self._stop.is_set():
                     return
                 log.warning("codistill %s: %s; reconnecting", self.worker_id, e)
-                shutclose(self._sock)
-                self._sock = None
+                with self._lock:
+                    old = self._sock
+                    self._sock = None
+                shutclose(old)
+                if s is not None and s is not old:
+                    shutclose(s)
                 self._stop.wait(self.reconnect_s)
 
-    def _serve_rounds(self) -> None:
-        s = self._sock
-        assert s is not None
+    def _serve_rounds(self, s: socket.socket) -> None:
         while not self._stop.is_set():
             # Idle between rounds can exceed transport.STALL_LIMIT (gap_s is
             # the leader's choice): wait for readability first so recv_frame

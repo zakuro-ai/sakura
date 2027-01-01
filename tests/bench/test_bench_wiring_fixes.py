@@ -80,3 +80,12 @@ def test_make_async_eval_sync_bridge_runs_workload_eval_fn():
     out = svc._sync_eval_fn(real_model, None)
     assert seen.get("called") is True
     assert out == {"val_loss": 1.0, "perplexity": 2.7}
+
+
+@pytest.mark.parametrize("raw_budget", ["nan", "NaN", "inf", "-inf", "not-a-number"])
+def test_cifar_download_rejects_non_finite_budget(monkeypatch, tmp_path, raw_budget):
+    from sakura.bench.workloads.cifar import _download_cifar_with_budget
+
+    monkeypatch.setenv("SAKURA_DATASET_BUDGET_S", raw_budget)
+    with pytest.raises(ValueError, match="SAKURA_DATASET_BUDGET_S"):
+        _download_cifar_with_budget(str(tmp_path), None)

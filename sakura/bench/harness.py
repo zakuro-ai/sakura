@@ -5,6 +5,7 @@ concrete workloads.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import platform
@@ -13,10 +14,20 @@ import tempfile
 import threading
 import time
 from dataclasses import asdict, dataclass, field
-from typing import Any, Callable, Iterator, Literal, Optional, cast
+from typing import Any, Callable, Iterator, Literal, Optional, Union, cast
 
 
 _CUDA_AVAILABLE: Optional[bool] = None
+
+
+def _wants_snapshot(svc: Any) -> bool:
+    """True when ``svc`` will read the weights snapshot published at this epoch end (AsyncEval in its async or trial
+    mode, AsyncCheckpoint without a state_provider)."""
+    wants = getattr(svc, "wants_snapshot", None)
+    try:
+        return bool(wants()) if callable(wants) else False
+    except Exception:  # noqa: BLE001 - a service's probe must never break the loop
+        return False
 
 
 def _cuda_available() -> bool:
@@ -72,6 +83,22 @@ def _parse_smi_line(line: str) -> Optional[tuple[float, float]]:
         return float(parts[0]), float(parts[1])
     except ValueError:
         return None
+
+
+def _resolve_physical_gpu(logical_device: int = 0) -> Union[int, str]:
+    """Map a logical CUDA device index through ``CUDA_VISIBLE_DEVICES`` to a
+    physical NVML / nvidia-smi index (int) or GPU UUID (str)."""
+    raw = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if not raw:
+        return logical_device
+    entries = [tok.strip() for tok in raw.split(",") if tok.strip()]
+    if not entries or logical_device < 0 or logical_device >= len(entries):
+        return logical_device
+    target = entries[logical_device]
+    try:
+        return int(target)
+    except ValueError:
+        return target
 
 
 class _GpuUtilSampler:
@@ -161,12 +188,21 @@ class _GpuUtilSampler:
             import pynvml
         except Exception:
             return False
+        inited = False
         try:
             pynvml.nvmlInit()
-            self._handle = pynvml.nvmlDeviceGetHandleByIndex(self.device)
+            inited = True
+            target = _resolve_physical_gpu(self.device)
+            if isinstance(target, int):
+                self._handle = pynvml.nvmlDeviceGetHandleByIndex(target)
+            else:
+                self._handle = pynvml.nvmlDeviceGetHandleByUUID(target)
             self._nvml = pynvml
             return True
         except Exception:
+            if inited:
+                with contextlib.suppress(Exception):
+                    pynvml.nvmlShutdown()
             return False
 
     def _poll_pynvml(self) -> None:
@@ -187,11 +223,12 @@ class _GpuUtilSampler:
         if shutil.which("nvidia-smi") is None:
             return False
         interval_ms = max(int(self.interval_s * 1000), 1)
+        target = _resolve_physical_gpu(self.device)
         try:
             self._proc = subprocess.Popen(
                 [
                     "nvidia-smi",
-                    f"--id={self.device}",
+                    f"--id={target}",
                     "--query-gpu=utilization.gpu,memory.used",
                     "--format=csv,noheader,nounits",
                     "-lms", str(interval_ms),
@@ -264,6 +301,17 @@ class RunReport:
     total_tokens: int = 0
     reached_target: Optional[bool] = None
     epochs_to_target: Optional[int] = None
+    # Time-to-target stop timing (SakuraRunner, pytorch-ddp). target_step: the global_step of the weights that
+    # reached the target (with async eval, the scored snapshot's step). stop_step: the global_step the stop took
+    # effect at. stop_delay_steps: stop_step - target_step (0 for the synchronous per-epoch check).
+    target_step: Optional[int] = None
+    stop_step: Optional[int] = None
+    stop_delay_steps: Optional[int] = None
+    # --- eval lag (K09.2), from AsyncEval.eval_stats; None without async_eval ---
+    eval_lag_steps_median: Optional[float] = None
+    eval_lag_steps_p95: Optional[float] = None
+    eval_duty_cycle: Optional[float] = None  # evaluator busy seconds per wall second
+    eval_trainer_blocked_s: Optional[float] = None  # training-thread seconds spent waiting on eval
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), indent=2)
@@ -493,6 +541,7 @@ class BaselineRunner:
                 ".collate_fn off it)."
             )
 
+        _cuda_reset_peak()
         with tempfile.TemporaryDirectory(prefix="sakura-hf-") as out_dir:
             args = TrainingArguments(
                 output_dir=out_dir,
@@ -514,9 +563,11 @@ class BaselineRunner:
                 callbacks=list(callbacks) if callbacks else None,
             )
 
-            t0 = time.perf_counter()
-            trainer.train()
-            elapsed = time.perf_counter() - t0
+            with _GpuUtilSampler() as gpu:
+                t0 = time.perf_counter()
+                trainer.train()
+                _cuda_sync()
+                elapsed = time.perf_counter() - t0
 
         try:
             n_samples = len(train_dataset) * workload.epochs
@@ -540,6 +591,10 @@ class BaselineRunner:
             final_metrics=final_metrics,
             git_sha=detect_git_sha(),
             hardware=detect_hardware(),
+            gpu_util_mean_pct=gpu.mean_pct,
+            gpu_util_max_pct=gpu.max_pct,
+            gpu_util_samples=gpu.n_samples,
+            gpu_mem_used_peak_mb=gpu.peak_mem_mb,
         )
 
     def _run_lightning_impl(self, workload: Workload, adapter: Optional[Any] = None) -> RunReport:
@@ -588,9 +643,12 @@ class BaselineRunner:
             callbacks=callbacks,
         )
 
-        t0 = time.perf_counter()
-        trainer.fit(lm, train_loader)
-        elapsed = time.perf_counter() - t0
+        _cuda_reset_peak()
+        with _GpuUtilSampler() as gpu:
+            t0 = time.perf_counter()
+            trainer.fit(lm, train_loader)
+            _cuda_sync()
+            elapsed = time.perf_counter() - t0
 
         # Approximate sample count (dataset size * epochs).
         try:
@@ -619,13 +677,18 @@ class BaselineRunner:
             final_metrics=final_metrics,
             git_sha=detect_git_sha(),
             hardware=detect_hardware(),
+            gpu_util_mean_pct=gpu.mean_pct,
+            gpu_util_max_pct=gpu.max_pct,
+            gpu_util_samples=gpu.n_samples,
+            gpu_mem_used_peak_mb=gpu.peak_mem_mb,
         )
 
     def _validate_mode(self) -> None:
         """Reject unsupported (mode, framework) combinations.
 
-        Time-to-target early stopping needs a synchronous per-epoch eval and
-        a plain Python training loop; only the pytorch-ddp runner has that.
+        Time-to-target early stopping needs a plain Python training loop that
+        checks a per-epoch eval or applies a ``stop`` command (async eval,
+        SakuraRunner); only the pytorch-ddp runner has that.
         Lightning and HF Trainer own their own loops and always run fixed
         epochs.
         """
@@ -754,11 +817,20 @@ class SakuraRunner(BaselineRunner):
         rt = SakuraRuntime(compute=self._compute)
         for svc in self._services:
             rt.install(svc)
+        watcher: Optional[_TargetWatcher] = None
+        if (self.mode == "time-to-target" and self.framework == "pytorch-ddp"
+                and rt.find("async_eval") is not None):
+            # Async eval produces the metrics: stop through a command once a scored snapshot reaches the target.
+            if workload.metric_target is None:
+                raise ValueError("time-to-target mode needs workload.metric_target")
+            name, value = workload.metric_target
+            watcher = _TargetWatcher(name, float(value), self._target_reached)
+            rt.install(watcher)
 
         # Run with the runtime active; the services observe via emitted events.
         if self.framework == "pytorch-ddp":
             with rt:
-                report = self._run_raw_pytorch_with_adapter(workload, rt)
+                report = self._run_raw_pytorch_with_adapter(workload, rt, watcher=watcher)
         elif self.framework == "lightning":
             with rt:
                 report = self._run_lightning_with_adapter(workload, rt)
@@ -791,8 +863,10 @@ class SakuraRunner(BaselineRunner):
         adapter = HFAdapter(rt, rank=0, world_size=1)
         return self._run_hf_impl(workload, callbacks=[adapter])
 
-    def _run_raw_pytorch_with_adapter(self, workload: Workload, rt: Any) -> RunReport:
+    def _run_raw_pytorch_with_adapter(self, workload: Workload, rt: Any,
+                                      watcher: Optional["_TargetWatcher"] = None) -> RunReport:
         from sakura.adapters.ddp import DDPAdapter
+        from sakura.commands import apply_set_lr
 
         model = workload.make_model()
         train_loader = workload.make_train_loader()
@@ -805,33 +879,13 @@ class SakuraRunner(BaselineRunner):
         _cuda_reset_peak()
         model = model.to(device)
 
-        # Bench-harness bridges for the async services. Each service the CLI
-        # factory built carries a `_bench_snapshot` dict; the harness writes
-        # the current model state_dict into all of them after each epoch so
-        # AsyncEval / AsyncCheckpoint can run their work on a different
-        # execution context (thread / subprocess) without coordinating with
-        # the training loop further. AsyncEval also reads val_loader from
-        # its snapshot — pinned to CPU so eval doesn't contend with the
-        # training device for compute.
-        bridge_snapshots: list[dict[str, Any]] = []
-        for svc_name in ("async_eval", "async_checkpoint"):
-            svc = rt.find(svc_name)
-            snap = getattr(svc, "_bench_snapshot", None) if svc is not None else None
-            if snap is not None:
-                bridge_snapshots.append(snap)
+        # Async services score / save the weights of a snapshot published at each epoch end
+        # (SakuraRuntime.snapshot: a CPU copy, versioned, that later steps cannot change); with AsyncEval
+        # installed, it produces the per-epoch metrics, so the loop runs no eval of its own.
         async_eval_svc = rt.find("async_eval")
-        async_eval_bridge: Any = getattr(async_eval_svc, "_bench_snapshot", None) \
-            if async_eval_svc is not None else None
-        async_eval_bridge_active = async_eval_bridge is not None
-        if self.mode == "time-to-target" and async_eval_bridge_active:
-            raise ValueError(
-                "time-to-target mode is incompatible with the async_eval service: "
-                "per-epoch metrics are produced asynchronously, so the early-stop "
-                "check has no synchronous metric to test. Run time-to-target "
-                "without async_eval (synchronous per-epoch eval)."
-            )
-        if async_eval_bridge_active:
-            async_eval_bridge["val_loader"] = _DeviceLoader(val_loader, "cpu")
+        async_eval_active = async_eval_svc is not None
+        # Time-to-target with async eval: no synchronous metric to test at the epoch end. The watcher sees each
+        # OnEvalResult and issues `stop`, which the loop applies at the next step end (adapter.poll()).
 
         adapter = DDPAdapter(rt, rank=0, world_size=1)
         adapter.on_train_begin(model, opt, train_loader, val_loader=val_loader)
@@ -863,6 +917,10 @@ class SakuraRunner(BaselineRunner):
             metrics: dict[str, Any] = {}
             reached_target: Optional[bool] = None
             epochs_to_target: Optional[int] = None
+            target_step: Optional[int] = None
+            stop_step: Optional[int] = None
+            stop_requested = False
+            global_step = 0
             for epoch in range(self._epoch_budget(workload)):
                 adapter.on_epoch_begin(epoch)
                 model.train()
@@ -871,20 +929,33 @@ class SakuraRunner(BaselineRunner):
                     opt.zero_grad()
                     loss, batch_n = self._forward_loss(workload, model, batch, device)
                     # Services may scale the loss before backward (fp16 GradScaler).
-                    loss = rt.scale_loss(loss)
-                    loss.backward()
+                    scaled = rt.scale_loss(loss)
+                    scaled.backward()
                     adapter.on_optimizer_step(opt)
                     # Services may drive the step (e.g. fp16 GradScaler.step+update).
                     # If none claims it, the loop steps as usual.
                     if not rt.optimizer_step(opt):
                         opt.step()
                     n_samples += batch_n
-                if bridge_snapshots:
-                    # Snapshot state_dict once, share across all bridged services.
-                    sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-                    for snap in bridge_snapshots:
-                        snap["state_dict"] = sd
-                if async_eval_bridge_active:
+                    global_step += 1
+                    # The unscaled loss, detached: no device sync unless a service reads it.
+                    adapter.on_train_step_end(step, loss=loss.detach(), batch_size=batch_n)
+                    # Commands from services act at the step boundary: save now, stop after this epoch's end.
+                    for cmd in adapter.poll():
+                        if cmd.kind == "save":
+                            _save_state(model, cmd.args.get("path") or f"step-{cmd.applied_at_step}.pt")
+                        elif cmd.kind == "set_lr":
+                            apply_set_lr(opt, float(cmd.args["lr"]))
+                        elif cmd.kind == "stop":
+                            stop_requested = True
+                            if stop_step is None:
+                                stop_step = cmd.applied_at_step
+                    if stop_requested:
+                        break
+                if any(_wants_snapshot(svc) for svc in rt.services):
+                    # One copy per epoch end, shared by every service that scores or saves it.
+                    rt.snapshot(model)
+                if async_eval_active:
                     # AsyncEval handles eval; final metrics pulled from its history at end.
                     metrics = {}
                 else:
@@ -895,19 +966,28 @@ class SakuraRunner(BaselineRunner):
                 if self._should_stop_for_target(workload, metrics):
                     reached_target = True
                     epochs_to_target = epoch + 1
+                    target_step = stop_step = global_step  # the synchronous check stops on the weights it scored
                     break
-            if self.mode == "time-to-target" and reached_target is None:
-                reached_target = False
+                if stop_requested:
+                    break
 
             # AsyncEval drains pending evals during on_train_end; that drain time
             # is part of the wallclock the user pays for. Stop the timer AFTER it.
             adapter.on_train_end(model)
+            if watcher is not None and watcher.fired:
+                # Reached on a scored snapshot (maybe only in the drain at train end, when no stop applies).
+                reached_target = True
+                epochs_to_target = watcher.target_epoch + 1
+                target_step = watcher.target_step
+            if self.mode == "time-to-target" and reached_target is None:
+                reached_target = False
             # CUDA kernels are async; block on them before stopping the clock.
             _cuda_sync()
             elapsed = time.perf_counter() - t0
-        if async_eval_bridge_active and async_eval_svc.history:
+        if async_eval_active and async_eval_svc.history:
             metrics = {k: v for k, v in async_eval_svc.history[-1].items()
-                       if k not in ("epoch", "skipped", "reason")}
+                       if k not in ("epoch", "global_step", "skipped", "reason")}
+        eval_stats: dict[str, Any] = async_eval_svc.eval_stats if async_eval_active else {}
 
         total_tokens = n_samples * (workload.tokens_per_sample or 0)
         return RunReport(
@@ -921,13 +1001,64 @@ class SakuraRunner(BaselineRunner):
             final_metrics=metrics,
             reached_target=reached_target,
             epochs_to_target=epochs_to_target,
+            target_step=target_step,
+            stop_step=stop_step if target_step is not None else None,
+            stop_delay_steps=(stop_step - target_step
+                              if target_step is not None and stop_step is not None else None),
             git_sha=detect_git_sha(),
             hardware=detect_hardware(),
             gpu_util_mean_pct=gpu.mean_pct,
             gpu_util_max_pct=gpu.max_pct,
             gpu_util_samples=gpu.n_samples,
             gpu_mem_used_peak_mb=gpu.peak_mem_mb,
+            eval_lag_steps_median=eval_stats.get("lag_steps_median"),
+            eval_lag_steps_p95=eval_stats.get("lag_steps_p95"),
+            eval_duty_cycle=eval_stats.get("duty_cycle"),
+            eval_trainer_blocked_s=eval_stats.get("trainer_blocked_s"),
         )
+
+
+class _TargetWatcher:
+    """Time-to-target with async eval: issues one ``stop`` once an ``OnEvalResult`` meets the target.
+
+    ``target_step`` / ``target_epoch``: the step and epoch of the first scored snapshot that met it.
+    """
+    name = "time_to_target"
+    priority = 90
+    requires: tuple[str, ...] = ("async_eval",)
+
+    def __init__(self, metric: str, target: float, reached: Callable[[str, float, float], bool]) -> None:
+        self._metric = metric
+        self._target = target
+        self._reached = reached
+        self._runtime: Any = None
+        self.fired = False
+        self.target_step: Optional[int] = None
+        self.target_epoch: int = 0
+
+    def on_install(self, runtime: Any) -> None:
+        self._runtime = runtime
+
+    def on_event(self, event: Any) -> None:
+        from sakura.events import OnEvalResult
+
+        if not isinstance(event, OnEvalResult) or self.fired:
+            return
+        observed = event.metrics.get(self._metric)
+        if observed is None or not self._reached(self._metric, float(observed), self._target):
+            return
+        from sakura.commands import Command
+
+        self.fired = True
+        self.target_step = event.step
+        self.target_epoch = event.epoch
+        self._runtime.issue(Command(kind="stop", based_on_step=event.step))
+
+
+def _save_state(model: Any, path: str) -> None:
+    import torch
+
+    torch.save(model.state_dict(), path)
 
 
 __all__ = ["Workload", "RunReport", "detect_hardware", "detect_git_sha", "BaselineRunner", "SakuraRunner"]

@@ -41,8 +41,12 @@ again. Every envelope therefore carries, under the MAC:
 
 - `kind` separates requests (`KIND_REQUEST`) from results (`KIND_RESULT`), so
   a request envelope reflected back (e.g. by the echo handler) is not
-  accepted as a result, nor a result as a request.
-- A result's `bound_to` is the nonce of the request it answers; the
+  accepted as a result, nor a result as a request. Remote training commands
+  have kinds of their own (`KIND_COMMAND_POLL`, `KIND_COMMAND`, see
+  `sakura.remote_commands`), so no dispatch envelope is accepted as a command
+  and no command as a dispatch request.
+- A result's `bound_to` is the nonce of the request it answers (a command's,
+  the nonce of the poll it answers); the
   dispatcher checks it, so a result captured from one call cannot be replayed
   as the answer to another. Requests carry zeros there.
 - The verifier rejects a timestamp older than `window_s` or further than
@@ -59,6 +63,7 @@ from __future__ import annotations
 import hashlib
 import heapq
 import hmac
+import math
 import os
 import secrets
 import struct
@@ -86,6 +91,12 @@ MAGIC = b"SKW\x02"
 _MAGIC_FAMILY = MAGIC[:3]
 KIND_REQUEST = 0x01
 KIND_RESULT = 0x02
+#: A training process asking its controller for commands (unbound, like a request).
+KIND_COMMAND_POLL = 0x03
+#: One command for the training loop, bound to the nonce of the poll it answers.
+KIND_COMMAND = 0x04
+_UNBOUND_KINDS = (KIND_REQUEST, KIND_COMMAND_POLL)
+_BOUND_KINDS = (KIND_RESULT, KIND_COMMAND)
 NONCE_LEN = 16
 _ZERO_BINDING = bytes(NONCE_LEN)
 _TS = struct.Struct(">Q")
@@ -132,7 +143,7 @@ def _resolve_key(key: Optional[bytes]) -> bytes:
     return k
 
 
-def _env_seconds(name: str, default: float) -> float:
+def _env_seconds(name: str, default: float, *, allow_zero: bool = False) -> float:
     raw = os.environ.get(name)
     if raw is None or raw == "":
         return default
@@ -140,8 +151,9 @@ def _env_seconds(name: str, default: float) -> float:
         value = float(raw)
     except ValueError:
         raise ValueError(f"{name}={raw!r} is not a number of seconds") from None
-    if not value > 0:
-        raise ValueError(f"{name} must be > 0 seconds, got {raw!r}")
+    if not math.isfinite(value) or (value < 0 if allow_zero else value <= 0):
+        bound = ">= 0" if allow_zero else "> 0"
+        raise ValueError(f"{name} must be a finite number {bound} seconds, got {raw!r}")
     return value
 
 
@@ -169,14 +181,16 @@ class ReplayCache:
         max_skew_s: float = DEFAULT_MAX_SKEW_S,
         max_entries: int = DEFAULT_MAX_ENTRIES,
     ) -> None:
-        if not window_s > 0:
-            raise ValueError("window_s must be > 0")
-        if max_skew_s < 0:
-            raise ValueError("max_skew_s must be >= 0")
+        window_f = float(window_s)
+        if not (math.isfinite(window_f) and window_f > 0):
+            raise ValueError("window_s must be a finite number > 0")
+        skew_f = float(max_skew_s)
+        if not (math.isfinite(skew_f) and skew_f >= 0):
+            raise ValueError("max_skew_s must be a finite number >= 0")
         if max_entries < 1:
             raise ValueError("max_entries must be >= 1")
-        self.window_s = float(window_s)
-        self.max_skew_s = float(max_skew_s)
+        self.window_s = window_f
+        self.max_skew_s = skew_f
         self.max_entries = int(max_entries)
         self._seen: set[bytes] = set()
         self._heap: list[tuple[float, bytes]] = []  # (issued_at, nonce), oldest first
@@ -215,6 +229,13 @@ class ReplayCache:
                 )
             if nonce in self._seen:
                 raise SignatureError("envelope nonce already seen: replayed envelope rejected")
+            # Do not evict newer valid entries (or raise the floor) for an older envelope
+            # that would be rejected immediately after eviction anyway.
+            if len(self._seen) >= self.max_entries and self._heap and issued_at <= self._heap[0][0]:
+                raise SignatureError(
+                    "envelope is older than the replay cache can vouch for (cache "
+                    "overflowed under load); rejecting it"
+                )
             while len(self._seen) >= self.max_entries:
                 old_ts, old_nonce = heapq.heappop(self._heap)
                 self._seen.discard(old_nonce)
@@ -243,7 +264,7 @@ def default_replay_cache() -> ReplayCache:
         if _default_cache is None:
             _default_cache = ReplayCache(
                 window_s=_env_seconds(WINDOW_ENV_VAR, DEFAULT_WINDOW_S),
-                max_skew_s=_env_seconds(SKEW_ENV_VAR, DEFAULT_MAX_SKEW_S),
+                max_skew_s=_env_seconds(SKEW_ENV_VAR, DEFAULT_MAX_SKEW_S, allow_zero=True),
             )
         return _default_cache
 
@@ -264,21 +285,21 @@ class Verified:
 
 
 def _check_kind(kind: int) -> None:
-    if kind not in (KIND_REQUEST, KIND_RESULT):
+    if kind not in _UNBOUND_KINDS + _BOUND_KINDS:
         raise ValueError(f"unknown envelope kind {kind!r}")
 
 
 def _binding(kind: int, bound_to: Optional[bytes], *, verifying: bool) -> bytes:
-    if kind == KIND_REQUEST:
+    if kind in _UNBOUND_KINDS:
         if bound_to is not None:
-            raise ValueError("request envelopes are not bound to another envelope")
+            raise ValueError("request and poll envelopes are not bound to another envelope")
         return _ZERO_BINDING
     if bound_to is None:
         if verifying:
             raise SignatureError(
-                "verifying a result envelope requires the nonce of the request it answers"
+                "verifying a result or command envelope requires the nonce of the request it answers"
             )
-        raise ValueError("result envelopes must be bound to their request nonce")
+        raise ValueError("result and command envelopes must be bound to their request nonce")
     b = bytes(bound_to)
     if len(b) != NONCE_LEN:
         raise ValueError(f"bound_to must be a {NONCE_LEN}-byte request nonce")
@@ -295,8 +316,8 @@ def sign(
 ) -> bytes:
     """Wrap `payload` in a v2 envelope: header (fresh nonce + timestamp) || HMAC tag || payload.
 
-    `kind=KIND_RESULT` requires `bound_to`, the nonce of the request being
-    answered (`nonce_of(request_envelope)`). `now` overrides the issue time
+    `kind=KIND_RESULT` (and `KIND_COMMAND`) requires `bound_to`, the nonce of
+    the request being answered (`nonce_of(request_envelope)`). `now` overrides the issue time
     (seconds since the epoch), for tests.
     """
     _check_kind(kind)
@@ -305,7 +326,9 @@ def sign(
     issued_ns = time.time_ns() if now is None else int(now * 1e9)
     header = MAGIC + bytes([kind]) + _TS.pack(issued_ns) + secrets.token_bytes(NONCE_LEN) + binding
     body = bytes(payload)
-    mac = hmac.new(k, header + body, hashlib.sha256).digest()
+    mac_ctx = hmac.new(k, header, hashlib.sha256)
+    mac_ctx.update(body)
+    mac = mac_ctx.digest()
     return header + mac + body
 
 
@@ -363,7 +386,9 @@ def verify_envelope(
     k = _resolve_key(key)
     received_mac = envelope[MAC_OFFSET : MAC_OFFSET + _MAC_LEN]
     payload = envelope[_MIN_ENVELOPE:]
-    expected_mac = hmac.new(k, header + payload, hashlib.sha256).digest()
+    mac_ctx = hmac.new(k, header, hashlib.sha256)
+    mac_ctx.update(payload)
+    expected_mac = mac_ctx.digest()
     if not hmac.compare_digest(received_mac, expected_mac):
         raise SignatureError("aux envelope failed HMAC verification; rejecting payload")
     if got_kind != kind:
@@ -374,7 +399,7 @@ def verify_envelope(
     expected_binding = _binding(kind, bound_to, verifying=True)
     if not hmac.compare_digest(bound, expected_binding):
         raise SignatureError(
-            "result envelope is bound to a different request; rejecting payload"
+            "envelope is bound to a different request; rejecting payload"
         )
     issued_at = issued_ns / 1e9
     cache = replay_cache if replay_cache is not None else default_replay_cache()
@@ -441,6 +466,8 @@ __all__ = [
     "DEFAULT_WINDOW_S",
     "HEADER_LEN",
     "KEY_ENV_VAR",
+    "KIND_COMMAND",
+    "KIND_COMMAND_POLL",
     "KIND_REQUEST",
     "KIND_RESULT",
     "MAC_OFFSET",

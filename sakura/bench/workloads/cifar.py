@@ -6,6 +6,7 @@ is available; synthetic 3×32×32 random tensors otherwise.
 """
 from __future__ import annotations
 
+import math
 import os
 import queue
 import tempfile
@@ -27,9 +28,17 @@ def _download_cifar_with_budget(cache_dir: str, transform: Any) -> tuple[Any, An
     in a daemon thread (must not block interpreter exit) and convert budget
     expiry into an exception the caller's fallback path already handles.
     """
-    from torchvision import datasets
-
-    budget_s = float(os.environ.get("SAKURA_DATASET_BUDGET_S", "180"))
+    raw_budget = os.environ.get("SAKURA_DATASET_BUDGET_S", "180")
+    try:
+        budget_s = float(raw_budget)
+    except ValueError:
+        raise ValueError(
+            f"SAKURA_DATASET_BUDGET_S must be a finite number, got {raw_budget!r}"
+        ) from None
+    if not math.isfinite(budget_s):
+        raise ValueError(
+            f"SAKURA_DATASET_BUDGET_S must be a finite number, got {raw_budget!r}"
+        )
     # Budget <= 0 means "don't even try". Expiring the budget does not stop the
     # transfer: the daemon thread below cannot be cancelled, so it keeps pulling
     # the 170 MB tarball in the background for the rest of the process, starving
@@ -40,6 +49,7 @@ def _download_cifar_with_budget(cache_dir: str, transform: Any) -> tuple[Any, An
             "CIFAR-10 download disabled (SAKURA_DATASET_BUDGET_S<=0); "
             "falling back to synthetic data"
         )
+    from torchvision import datasets
     out: "queue.Queue[Any]" = queue.Queue()
 
     def _dl() -> None:
@@ -71,7 +81,7 @@ def _make_model(num_classes: int = 10) -> torch.nn.Module:
 
 def _make_loaders(batch_size: int = 64, n_train: int = 256, n_val: int = 64) -> tuple[Any, Any]:
     try:
-        from torchvision import datasets, transforms
+        from torchvision import transforms
         cache_dir = os.path.join(tempfile.gettempdir(), "sakura-cifar-cache")
         os.makedirs(cache_dir, exist_ok=True)
         # ResNet-50 expects roughly ImageNet-statistics normalization; for a
@@ -137,7 +147,7 @@ def _make_imagenet_loaders(batch_size: int, n_train: int, n_val: int) -> tuple[A
     unavailable or the dataset can't be downloaded.
     """
     try:
-        from torchvision import datasets, transforms
+        from torchvision import transforms
         cache_dir = os.path.join(tempfile.gettempdir(), "sakura-cifar-cache")
         os.makedirs(cache_dir, exist_ok=True)
         transform = transforms.Compose([

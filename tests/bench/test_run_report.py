@@ -110,3 +110,14 @@ def test_workload_accepts_tokens_and_block_types():
     )
     assert w2.tokens_per_sample is None
     assert w2.block_types == ()
+
+
+def test_run_report_eval_lag_fields_roundtrip_and_old_json_loads():
+    r = RunReport(workload="w", framework="pytorch-ddp", eval_lag_steps_median=2.0, eval_lag_steps_p95=5.0,
+                  eval_duty_cycle=0.25)
+    assert RunReport.from_json(r.to_json()) == r
+    old = json.loads(RunReport(workload="w", framework="pytorch-ddp").to_json())
+    for k in ("eval_lag_steps_median", "eval_lag_steps_p95", "eval_duty_cycle"):
+        old.pop(k)
+    r2 = RunReport.from_json(json.dumps(old))
+    assert r2.eval_lag_steps_median is None and r2.eval_duty_cycle is None

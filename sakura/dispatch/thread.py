@@ -24,6 +24,8 @@ in-flight blocks at submit-time when the pool is saturated.
 """
 from __future__ import annotations
 
+import concurrent.futures
+import math
 import threading
 import time
 from concurrent.futures import Future as _StdFuture, ThreadPoolExecutor
@@ -35,13 +37,23 @@ from sakura.dispatch.base import Dispatcher, Future, Result
 class _ThreadFuture(Future):
     """Sakura Future wrapping a stdlib concurrent.futures.Future."""
 
-    def __init__(self, std_future: _StdFuture[Any], t_submit: int):
+    def __init__(
+        self,
+        std_future: _StdFuture[tuple[Any, int]],
+        t_submit: int,
+        deadline: Optional[float] = None,
+    ):
         self._fut = std_future
         self._t_submit = t_submit
+        self._deadline = deadline
 
     def result(self, timeout: Optional[float] = None) -> Result:
-        value = self._fut.result(timeout=timeout)
-        elapsed_us = (time.perf_counter_ns() - self._t_submit) // 1000
+        eff_timeout = timeout
+        if self._deadline is not None:
+            remaining = max(0.0, self._deadline - time.perf_counter())
+            eff_timeout = remaining if eff_timeout is None else min(eff_timeout, remaining)
+        value, t_done = self._fut.result(timeout=eff_timeout)
+        elapsed_us = max(0, (t_done - self._t_submit) // 1000)
         return Result(value=value, elapsed_us=elapsed_us)
 
     def done(self) -> bool:
@@ -65,6 +77,11 @@ class ThreadDispatcher(Dispatcher):
                                          thread_name_prefix="sakura-thread")
         self._closed = False
         self._lock = threading.Lock()
+        self._futures: set[_StdFuture[Any]] = set()
+
+    def _discard_future(self, fut: _StdFuture[Any]) -> None:
+        with self._lock:
+            self._futures.discard(fut)
 
     def submit(
         self,
@@ -73,21 +90,40 @@ class ThreadDispatcher(Dispatcher):
         timeout_ms: Optional[int] = None,
         **kwargs: Any,
     ) -> Future:
+        deadline: Optional[float] = None
+        if timeout_ms is not None:
+            if isinstance(timeout_ms, bool) or not (math.isfinite(timeout_ms) and timeout_ms > 0):
+                raise ValueError(f"timeout_ms must be a finite number > 0, got {timeout_ms!r}")
+            deadline = time.perf_counter() + float(timeout_ms) / 1000.0
         with self._lock:
             if self._closed:
                 raise RuntimeError("ThreadDispatcher is shutdown; cannot submit")
             t0 = time.perf_counter_ns()
-            std_fut = self._pool.submit(callable, *args, **kwargs)
-        return _ThreadFuture(std_fut, t0)
+
+            def _run() -> tuple[Any, int]:
+                val = callable(*args, **kwargs)
+                return val, time.perf_counter_ns()
+
+            std_fut = self._pool.submit(_run)
+            self._futures.add(std_fut)
+        std_fut.add_done_callback(self._discard_future)
+        return _ThreadFuture(std_fut, t0, deadline=deadline)
 
     def shutdown(self, *, timeout_s: float = 30.0) -> None:
+        if isinstance(timeout_s, bool) or not (math.isfinite(timeout_s) and timeout_s >= 0):
+            raise ValueError(f"timeout_s must be a finite number >= 0, got {timeout_s!r}")
         with self._lock:
             if self._closed:
                 return
             self._closed = True
-        # `wait=True` blocks for in-flight tasks; honor timeout via cancel_futures
-        # on Python 3.9+ where the pool may release pending tasks early.
-        self._pool.shutdown(wait=True, cancel_futures=True)
+            pending = list(self._futures)
+        for fut in pending:
+            fut.cancel()
+        still_running = [fut for fut in pending if not fut.done()]
+        not_done: set[_StdFuture[Any]] = set()
+        if still_running:
+            _, not_done = concurrent.futures.wait(still_running, timeout=float(timeout_s))
+        self._pool.shutdown(wait=not not_done, cancel_futures=True)
 
     def stats(self) -> dict[str, Any]:
         return {"kind": "thread"}

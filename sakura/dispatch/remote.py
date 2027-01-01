@@ -99,25 +99,47 @@ class _WireFuture(Future):
         return bool(self._fut.cancel())
 
 
+_WIRE_DTYPES: dict[np.dtype[Any], int] = {
+    np.dtype(np.float32): 0,
+    np.dtype(np.float16): 1,
+    np.dtype(np.int64): 10,
+    np.dtype(np.int32): 11,
+    np.dtype(np.uint8): 12,
+    np.dtype(np.bool_): 13,
+}
+_U32_MAX = 0xFFFF_FFFF
+
+
+def _wire_dtype_id(arr: np.ndarray[Any, np.dtype[Any]]) -> Optional[int]:
+    """Wire dtype ID for a plain, native-endian numpy array, or None if it
+    cannot be represented losslessly in sakura-wire's tensor codec."""
+    if type(arr) is not np.ndarray or not arr.dtype.isnative:
+        return None
+    dtype_id = _WIRE_DTYPES.get(arr.dtype)
+    if dtype_id is None:
+        return None
+    if any(int(d) < 0 or int(d) > _U32_MAX for d in arr.shape):
+        return None
+    return dtype_id
+
+
 def _array_to_tensor_dict(arr: np.ndarray[Any, np.dtype[Any]]) -> dict[str, Any]:
-    """Pack a numpy array into the tensor-dict shape sakura-wire expects."""
-    if arr.dtype == np.float32:
-        dtype_id = 0
-    elif arr.dtype == np.float16:
-        dtype_id = 1
-    elif arr.dtype == np.int64:
-        dtype_id = 10
-    elif arr.dtype == np.int32:
-        dtype_id = 11
-    elif arr.dtype == np.bool_:
-        dtype_id = 13
-    else:
-        dtype_id = 12  # U8 fallback
+    """Pack a numpy array into the tensor-dict shape sakura-wire expects.
+
+    Raises ``ValueError`` for dtypes or shapes the wire tensor codec does not
+    support natively instead of silently downgrading them to ``uint8``.
+    """
+    dtype_id = _wire_dtype_id(arr)
+    if dtype_id is None:
+        raise ValueError(
+            f"unsupported wire tensor array (dtype={arr.dtype!r}, shape={arr.shape!r}); "
+            "supported native dtypes: float32, float16, int64, int32, uint8, bool"
+        )
     return {
         "shape": [int(d) for d in arr.shape],
         "dtype_id": dtype_id,
         "device_id": 0,  # CPU
-        "data": bytes(arr.tobytes()),
+        "data": arr.tobytes(order="C"),
     }
 
 
@@ -165,15 +187,25 @@ class RemoteDispatcher(Dispatcher):
         timeout_ms: Optional[int] = None,
         **kwargs: Any,
     ) -> Future:
-        """Cloudpickle the callable + non-tensor args; ship tensor args as raw bytes."""
+        """Cloudpickle the callable + non-tensor args; ship wire-supported
+        numpy arrays as raw tensor bytes while preserving exact dtype, 0-D
+        shape, and original positional argument order."""
         tensor_args: list[np.ndarray[Any, np.dtype[Any]]] = []
         non_tensor_args: list[Any] = []
+        arg_order: list[bool] = []
         for a in args:
-            if isinstance(a, np.ndarray):
+            if isinstance(a, np.ndarray) and _wire_dtype_id(a) is not None:
                 tensor_args.append(a)
+                arg_order.append(True)
             else:
                 non_tensor_args.append(a)
-        spec = {"fn": callable, "args": tuple(non_tensor_args), "kwargs": kwargs}
+                arg_order.append(False)
+        spec = {
+            "fn": callable,
+            "args": tuple(non_tensor_args),
+            "kwargs": kwargs,
+            "arg_order": tuple(arg_order),
+        }
         aux = signing.sign(cloudpickle.dumps(spec), key=self._hmac_key)
         tensor_dicts = [_array_to_tensor_dict(a) for a in tensor_args]
         native_fut = self._dispatcher.submit(

@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import socket
+import struct
 import threading
 import time
 
@@ -306,3 +308,55 @@ def test_auto_without_samples_falls_back_to_int8_k1():
     assert leader.link_plan is None
     with pytest.raises(ValueError):
         Leader(model_fn=WideNet, port=_free_port(), expected=["c"], shards=-1)
+
+
+def test_tcp_rtt_gated_on_linux_platform(monkeypatch):
+    from sakura.services.federation import probe as probe_mod
+
+    called = {"getsockopt": 0}
+
+    class _FakeSock:
+        def getsockopt(self, level, optname, buflen):
+            called["getsockopt"] += 1
+            buf = bytearray(104)
+            struct.pack_into("I", buf, 68, 12_500)  # 12.5 ms in us
+            return bytes(buf)
+
+    monkeypatch.setattr(socket, "TCP_INFO", 11, raising=False)
+
+    monkeypatch.setattr(probe_mod.sys, "platform", "darwin")
+    assert tcp_rtt_s(_FakeSock()) is None  # type: ignore[arg-type]
+    assert called["getsockopt"] == 0
+
+    monkeypatch.setattr(probe_mod.sys, "platform", "freebsd14")
+    assert tcp_rtt_s(_FakeSock()) is None  # type: ignore[arg-type]
+    assert called["getsockopt"] == 0
+
+    monkeypatch.setattr(probe_mod.sys, "platform", "linux")
+    assert tcp_rtt_s(_FakeSock()) == pytest.approx(0.0125)  # type: ignore[arg-type]
+    assert called["getsockopt"] == 1
+
+
+@pytest.mark.parametrize("elapsed_s", [float("nan"), float("inf"), float("-inf")])
+@pytest.mark.parametrize("rtt_s", [None, 0.01, float("nan"), float("inf"), -0.5])
+def test_sample_from_fullsync_guards_non_finite_for_plan_links(elapsed_s, rtt_s):
+    sample = sample_from_fullsync("w", 100_000, elapsed_s, rtt_s)
+    assert math.isfinite(sample.bytes_per_s) and sample.bytes_per_s >= 0.0
+    assert math.isfinite(sample.rtt_s) and sample.rtt_s >= 0.0
+    assert math.isfinite(sample.bdp_bytes)
+    plan = plan_links({"w": sample}, NUMEL, BN_NUMEL, BUDGET_S)
+    assert plan is not None
+    assert math.isfinite(plan.est_round_s)
+
+
+def test_codec_payload_bytes_rejects_unknown_codec(monkeypatch):
+    from sakura.services.federation import probe as probe_mod
+
+    with pytest.raises(ValueError, match="unknown codec"):
+        codec_payload_bytes("bogus_codec", 1024)
+
+    # Even if _codec_base ever returned an unhandled base, must raise instead of falling through to topk2.
+    monkeypatch.setattr(probe_mod, "_codec_base", lambda _k: "unhandled_future_codec")
+    monkeypatch.setattr(probe_mod, "_topk_density", lambda _k: 0.1)
+    with pytest.raises(ValueError, match="unknown codec"):
+        codec_payload_bytes("unhandled_future_codec", 1024)

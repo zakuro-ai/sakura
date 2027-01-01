@@ -65,3 +65,51 @@ def test_ddp_adapter_passes_world_size_through():
     adapter = DDPAdapter(rt, rank=2, world_size=8)
     adapter.on_epoch_end(epoch=0, model=None, optimizer=None, metrics={})
     assert seen_world == [8]
+
+
+class _StepRecorder(BaseService):
+    name = "steps"
+    priority = 10
+
+    def __init__(self):
+        super().__init__()
+        self.seen: list[tuple] = []
+
+    def on_optimizer_step(self, event):
+        self.seen.append(("opt", event.global_step))
+
+    def on_train_step_end(self, event):
+        self.seen.append(("end", event.step, event.global_step, event.loss, event.samples_seen))
+
+    def on_epoch_end(self, event):
+        self.seen.append(("epoch", event.epoch, event.global_step))
+
+
+def test_ddp_adapter_counts_global_step_and_samples():
+    rt = SakuraRuntime()
+    rec = _StepRecorder()
+    rt.install(rec)
+    adapter = DDPAdapter(rt, rank=0, world_size=1)
+    adapter.on_train_begin(object(), object(), None)
+    for epoch in range(2):
+        for step in range(2):
+            adapter.on_optimizer_step(object())
+            adapter.on_train_step_end(step, loss=0.25 * step, batch_size=8)
+        adapter.on_epoch_end(epoch, None, None, metrics={})
+    assert rec.seen == [
+        ("opt", 0), ("end", 0, 1, 0.0, 8), ("opt", 1), ("end", 1, 2, 0.25, 16), ("epoch", 0, 2),
+        ("opt", 2), ("end", 0, 3, 0.0, 24), ("opt", 3), ("end", 1, 4, 0.25, 32), ("epoch", 1, 4),
+    ]
+    assert adapter.global_step == 4
+
+
+def test_ddp_step_end_without_a_batch_size_or_loss_reports_none_and_a_new_run_restarts_the_count():
+    rt = SakuraRuntime()
+    rec = _StepRecorder()
+    rt.install(rec)
+    adapter = DDPAdapter(rt, rank=0, world_size=1)
+    adapter.on_optimizer_step(object())
+    adapter.on_train_step_end(0)
+    adapter.on_train_begin(object(), object(), None)
+    adapter.on_train_step_end(0)
+    assert rec.seen == [("opt", 0), ("end", 0, 1, None, None), ("end", 0, 0, None, None)]

@@ -4,6 +4,7 @@ first-round log on leader and worker (CPU-only loopback e2e)."""
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 
@@ -90,6 +91,17 @@ class TestRule:
         assert "IID shards" in line
         # tolerant of a malformed advisory off the wire
         assert "NONE" in format_advisory({})
+
+    def test_non_finite_rates_cannot_bypass_warning(self):
+        adv = scope_advisory({"bad": float("inf"), "nan": float("nan"), "fast": 100.0, "slow": 10.0})
+        assert adv["verdict"] == "warn"
+        assert math.isfinite(adv["fleet_speedup"])
+        assert adv["fleet_speedup"] == pytest.approx(1.1)
+        assert "bad" not in adv["rates"] and "nan" not in adv["rates"]
+
+        empty = scope_advisory({"a": float("inf"), "b": float("nan")}, 10_000)
+        assert empty["verdict"] == "unchecked"
+        assert empty["rates"] == {}
 
 
 class TestFirstRoundAdvisory:

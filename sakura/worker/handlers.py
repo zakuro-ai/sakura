@@ -40,10 +40,12 @@ _DTYPE_TABLE = {
 def _tensors_to_arrays(tensors: list[dict[str, Any]]) -> list[np.ndarray[Any, np.dtype[Any]]]:
     out: list[np.ndarray[Any, np.dtype[Any]]] = []
     for t in tensors:
-        dtype = _DTYPE_TABLE.get(t["dtype_id"], np.uint8)
-        arr: np.ndarray[Any, np.dtype[Any]] = np.frombuffer(t["data"], dtype=dtype)
-        if t["shape"]:
-            arr = arr.reshape(tuple(t["shape"]))
+        dtype_id = t["dtype_id"]
+        if dtype_id not in _DTYPE_TABLE:
+            raise ValueError(f"unsupported wire tensor dtype_id: {dtype_id!r}")
+        dtype = _DTYPE_TABLE[dtype_id]
+        shape = tuple(int(d) for d in t["shape"])
+        arr: np.ndarray[Any, np.dtype[Any]] = np.frombuffer(t["data"], dtype=dtype).reshape(shape)
         out.append(arr)
     return out
 
@@ -100,8 +102,22 @@ def handle_exec_cloudpickled(tensors: list[dict[str, Any]], aux: bytes) -> Tuple
     extra_args = spec.get("args", ())
     kwargs = spec.get("kwargs", {})
     arrays = _tensors_to_arrays(tensors)
+    arg_order = spec.get("arg_order")
+    if arg_order is not None:
+        t_iter = iter(arrays)
+        a_iter = iter(extra_args)
+        n_tensors = sum(1 for is_tensor in arg_order if is_tensor)
+        if n_tensors != len(arrays) or (len(arg_order) - n_tensors) != len(extra_args):
+            raise ValueError(
+                f"arg_order mismatch: expected {n_tensors} tensor(s) and "
+                f"{len(arg_order) - n_tensors} extra arg(s), got {len(arrays)} and {len(extra_args)}"
+            )
+        call_args = [next(t_iter) if is_tensor else next(a_iter) for is_tensor in arg_order]
+    else:
+        # Backwards compatibility for specs built without arg_order.
+        call_args = [*arrays, *extra_args]
     try:
-        out = fn(*arrays, *extra_args, **kwargs)
+        out = fn(*call_args, **kwargs)
     except Exception as exc:  # noqa: BLE001 - reported to the dispatcher
         out = exc
     return ([], signing.sign(_encode_result(out), kind=signing.KIND_RESULT, bound_to=request_nonce))

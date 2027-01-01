@@ -35,6 +35,7 @@ from sakura.services.federation.transport import (  # noqa: E402
     PROTO_VER,
     WireDead,
     recv_frame,
+    shutclose,
 )
 
 
@@ -468,3 +469,434 @@ class TestStreamingDiLoCo:
         t0 = time.monotonic()
         svc.on_train_step_begin(None)
         assert time.monotonic() - t0 < 0.1
+
+
+class TestShutdown:
+    def test_shutdown_withdraws_a_request_the_trainer_will_never_service(self):
+        """A round that begins as the trainer stops posts a snapshot request.
+        on_runtime_shutdown runs on the training thread, so nobody services
+        it: the bg thread must give it up at once, not hold the shutdown for
+        its whole join (a churn leave then blocked the fleet for 10 s)."""
+        svc = FederationService("127.0.0.1", 1, "w", 1)
+        raised = []
+
+        def bg():
+            try:
+                svc._post(svc._snap_req, svc._snap_done, 60.0, "snapshot")
+            except WireDead as e:
+                raised.append(e)
+
+        svc._thread = threading.Thread(target=bg, daemon=True)
+        svc._thread.start()
+        deadline = time.monotonic() + 10.0
+        while not svc._snap_req.is_set() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert svc._snap_req.is_set()
+
+        svc.on_runtime_shutdown(None)
+
+        assert not svc._thread.is_alive(), "bg thread outlived the shutdown join"
+        assert len(raised) == 1 and "snapshot" in str(raised[0])
+        assert not svc._snap_req.is_set()  # withdrawn: no stale service later
+
+
+class TestSampleWeightValidation:
+    """P0: zero-sample rounds fall back to uniform weighting; NaN/negative
+    n_samples are rejected and isolated to the faulty worker."""
+
+    def test_gather_drops_nan_and_negative_n_samples(self):
+        import json as _json
+        from sakura.services.federation.transport import FT_UPLOAD_META, send_frame
+
+        leader = Leader(model_fn=TinyNet, port=0, expected=["bad", "good"], codec="fp32raw")
+        for bad_n in (float("nan"), float("inf"), -3.0):
+            srv_ctl, cli_ctl = socket.socketpair()
+            srv_d, cli_d = socket.socketpair()
+            try:
+                wc = leader.workers["bad"]
+                wc.ctl = srv_ctl
+                wc.data = {0: srv_d}
+                wc.alive = True
+                wc.gen += 1
+                gen = wc.gen
+                send_frame(
+                    cli_ctl,
+                    FT_UPLOAD_META,
+                    1,
+                    _json.dumps({"plen": 4, "n_samples": bad_n}).encode(),
+                )
+                out: dict = {}
+                leader._gather_one(wc, gen, 1, out, time.monotonic() + 5.0)
+                assert "bad" not in out
+                assert wc.alive is False
+            finally:
+                for s in (srv_ctl, cli_ctl, srv_d, cli_d):
+                    shutclose(s)
+
+    def test_leader_round_uniform_fallback_on_zero_samples_and_rejects_nan(self):
+        import json as _json
+        from sakura.services.federation.transport import (
+            FT_ACK_APPLIED,
+            FT_BCAST_CHUNK,
+            FT_BCAST_META,
+            FT_ROUND_BEGIN,
+            recv_blob,
+            recv_ctl,
+            send_frame,
+        )
+
+        leader = Leader(
+            model_fn=TinyNet,
+            port=0,
+            expected=["a", "b"],
+            codec="fp32raw",
+        )
+        n = leader.fs.numel
+        delta_a = torch.full((n,), 0.02, dtype=torch.float32)
+        delta_b = torch.full((n,), -0.01, dtype=torch.float32)
+        pl_a, _, _ = codec_encode(delta_a, None, "fp32raw")
+        pl_b, _, _ = codec_encode(delta_b, None, "fp32raw")
+        bn_bytes = leader.bn.numpy().tobytes()
+
+        socks = []
+        stop = threading.Event()
+        responders = []
+
+        def _peer_loop(cli_ctl, cli_d):
+            while not stop.is_set():
+                try:
+                    ft, rnd, pl = recv_ctl(cli_ctl, time.monotonic() + 0.5)
+                    if ft == FT_ROUND_BEGIN:
+                        ft2, rnd2, bpl = recv_ctl(cli_ctl, time.monotonic() + 5.0)
+                        assert ft2 == FT_BCAST_META and rnd2 == rnd
+                        bmeta = _json.loads(bpl)
+                        buf = bytearray(bmeta["plen"])
+                        recv_blob(cli_d, FT_BCAST_CHUNK, rnd, bmeta["plen"], buf)
+                        ft3, _, _ = recv_ctl(cli_ctl, time.monotonic() + 5.0)
+                        assert ft3 == FT_BCAST_META
+                        send_frame(
+                            cli_ctl,
+                            FT_ACK_APPLIED,
+                            rnd,
+                            _json.dumps(
+                                {"hash16": anchor_hash16(leader.anchor, leader.bn).hex()}
+                            ).encode(),
+                        )
+                except WireDead:
+                    if stop.is_set():
+                        return
+                    # Dropped worker ("b" in Case 2) has its socket closed by leader
+                    return
+
+        try:
+            for wid in ("a", "b"):
+                srv_ctl, cli_ctl = socket.socketpair()
+                srv_d, cli_d = socket.socketpair()
+                socks.extend([srv_ctl, cli_ctl, srv_d, cli_d])
+                wc = leader.workers[wid]
+                wc.ctl = srv_ctl
+                wc.data = {0: srv_d}
+                wc.alive = True
+                t = threading.Thread(target=_peer_loop, args=(cli_ctl, cli_d), daemon=True)
+                t.start()
+                responders.append(t)
+
+            # Case 1: all workers report n_samples=0 -> uniform 0.5 weights, no ZeroDivisionError
+            def gather_zero(wc, gen, rnd, out, deadline):
+                pl = pl_a if wc.worker_id == "a" else pl_b
+                out[wc.worker_id] = ({"plen": len(pl), "n_samples": 0}, pl, bn_bytes)
+
+            leader._gather_one = gather_zero  # type: ignore[method-assign]
+            rec1 = leader.run_round()
+            assert rec1 is not None
+            assert rec1["weights"] == {"a": 0.5, "b": 0.5}
+            assert rec1["consensus_ok"] is True
+
+            # Case 2: worker b injects n_samples=NaN -> dropped; worker a (16 samples) commits alone
+            def gather_nan(wc, gen, rnd, out, deadline):
+                if wc.worker_id == "a":
+                    out["a"] = ({"plen": len(pl_a), "n_samples": 16}, pl_a, bn_bytes)
+                else:
+                    out["b"] = ({"plen": len(pl_b), "n_samples": float("nan")}, pl_b, bn_bytes)
+
+            leader._gather_one = gather_nan  # type: ignore[method-assign]
+            rec2 = leader.run_round()
+            assert rec2 is not None
+            assert rec2["participants"] == ["a"]
+            assert rec2["weights"] == {"a": 1.0}
+            assert leader.workers["b"].alive is False
+        finally:
+            stop.set()
+            for t in responders:
+                t.join(2.0)
+            for s in socks:
+                shutclose(s)
+
+
+def test_federation_service_sharded_apply_uses_slice_without_zeroing():
+    model_ref = TinyNet()
+    model_svc = TinyNet()
+    model_svc.load_state_dict(model_ref.state_dict())
+
+    svc = FederationService("127.0.0.1", 1, "w", 16)
+    svc.fs = FlatState(model_svc)
+    fs_ref = FlatState(model_ref)
+    n = svc.fs.numel
+    lo, hi = 17, n // 2 + 5
+    svc.apply_vec = torch.full((n,), float("nan"), dtype=torch.float32)
+    slice_delta = torch.randn(hi - lo, dtype=torch.float32) * 0.05
+    svc.apply_vec[lo:hi].copy_(slice_delta)
+    svc._apply_slice = (lo, hi)
+    svc._bn_pending = None
+    svc._apply_req.set()
+    svc._service_round_requests()
+    assert svc._apply_done.is_set()
+
+    full_delta = torch.zeros(n, dtype=torch.float32)
+    full_delta[lo:hi].copy_(slice_delta)
+    fs_ref.add_params_from(full_delta)
+    for p_ref, p_svc in zip(fs_ref.params, svc.fs.params):
+        assert torch.equal(p_ref, p_svc)
+
+
+class TestLeaderHardening:
+    """P0/P1 federation leader & region security, staging, and concurrency guards."""
+
+    def test_leader_and_region_torch_load_use_weights_only(self, tmp_path, monkeypatch):
+        from sakura.services.federation.region import RegionAggregator
+
+        persist_l = tmp_path / "leader.pt"
+        persist_r = tmp_path / "region.pt"
+
+        l0 = Leader(model_fn=TinyNet, port=0, expected=["a"], codec="int8", persist_path=str(persist_l))
+        l0._persist(1, str(persist_l))
+
+        r0 = RegionAggregator(
+            model_fn=TinyNet, port=0, expected=["a"], region="r1",
+            root_host="127.0.0.1", root_port=1, persist_path=str(persist_r),
+        )
+        r0._persist_tiers()
+
+        seen_kwargs: list[dict] = []
+        real_load = torch.load
+
+        def spy_load(*args, **kwargs):
+            seen_kwargs.append(dict(kwargs))
+            return real_load(*args, **kwargs)
+
+        monkeypatch.setattr(torch, "load", spy_load)
+        l1 = Leader(model_fn=TinyNet, port=0, expected=["a"], codec="int8", persist_path=str(persist_l))
+        r1 = RegionAggregator(
+            model_fn=TinyNet, port=0, expected=["a"], region="r1",
+            root_host="127.0.0.1", root_port=1, persist_path=str(persist_r),
+        )
+        assert l1.round == 1
+        assert r1.restored_from == (0, -1)
+        assert len(seen_kwargs) == 2
+        assert all(kw.get("weights_only") is True for kw in seen_kwargs)
+
+    def test_nonfinite_and_wrong_size_bn_dropped_per_worker(self):
+        import json as _json
+        from sakura.services.federation.transport import (
+            FT_ACK_APPLIED,
+            FT_BCAST_CHUNK,
+            FT_BCAST_META,
+            FT_ROUND_BEGIN,
+            recv_blob,
+            recv_ctl,
+            send_frame,
+        )
+
+        leader = Leader(model_fn=TinyNet, port=0, expected=["a", "b"], codec="fp32raw")
+        n = leader.fs.numel
+        pl_a, _, _ = codec_encode(torch.full((n,), 0.01, dtype=torch.float32), None, "fp32raw")
+        pl_b, _, _ = codec_encode(torch.full((n,), -0.01, dtype=torch.float32), None, "fp32raw")
+        good_bn = leader.bn.numpy().tobytes()
+        nan_bn_t = leader.bn.clone()
+        nan_bn_t[0] = float("nan")
+        nan_bn = nan_bn_t.numpy().tobytes()
+
+        socks = []
+        stop = threading.Event()
+        responders = []
+
+        def _peer_loop(cli_ctl, cli_d):
+            while not stop.is_set():
+                try:
+                    ft, rnd, _ = recv_ctl(cli_ctl, time.monotonic() + 0.5)
+                    if ft == FT_ROUND_BEGIN:
+                        ft2, rnd2, bpl = recv_ctl(cli_ctl, time.monotonic() + 5.0)
+                        assert ft2 == FT_BCAST_META and rnd2 == rnd
+                        bmeta = _json.loads(bpl)
+                        buf = bytearray(bmeta["plen"])
+                        recv_blob(cli_d, FT_BCAST_CHUNK, rnd, bmeta["plen"], buf)
+                        ft3, _, _ = recv_ctl(cli_ctl, time.monotonic() + 5.0)
+                        assert ft3 == FT_BCAST_META
+                        send_frame(
+                            cli_ctl,
+                            FT_ACK_APPLIED,
+                            rnd,
+                            _json.dumps(
+                                {"hash16": anchor_hash16(leader.anchor, leader.bn).hex()}
+                            ).encode(),
+                        )
+                except WireDead:
+                    return
+
+        try:
+            for wid in ("a", "b"):
+                srv_ctl, cli_ctl = socket.socketpair()
+                srv_d, cli_d = socket.socketpair()
+                socks.extend([srv_ctl, cli_ctl, srv_d, cli_d])
+                wc = leader.workers[wid]
+                wc.ctl = srv_ctl
+                wc.data = {0: srv_d}
+                wc.alive = True
+                t = threading.Thread(target=_peer_loop, args=(cli_ctl, cli_d), daemon=True)
+                t.start()
+                responders.append(t)
+
+            # Worker b sends NaN BN; worker a commits alone and leader.bn stays finite.
+            def gather_nan_bn(wc, gen, rnd, out, deadline):
+                if wc.worker_id == "a":
+                    out["a"] = ({"plen": len(pl_a), "n_samples": 16}, pl_a, good_bn)
+                else:
+                    out["b"] = ({"plen": len(pl_b), "n_samples": 16}, pl_b, nan_bn)
+
+            leader._gather_one = gather_nan_bn  # type: ignore[method-assign]
+            rec = leader.run_round()
+            assert rec is not None
+            assert rec["participants"] == ["a"]
+            assert leader.workers["b"].alive is False
+            assert bool(torch.isfinite(leader.bn).all())
+
+            # Re-attach worker b with truncated BN sideband -> dropped per-worker too.
+            srv_ctl2, cli_ctl2 = socket.socketpair()
+            srv_d2, cli_d2 = socket.socketpair()
+            socks.extend([srv_ctl2, cli_ctl2, srv_d2, cli_d2])
+            wb = leader.workers["b"]
+            wb.ctl = srv_ctl2
+            wb.data = {0: srv_d2}
+            wb.alive = True
+            wb.gen += 1
+
+            def gather_short_bn(wc, gen, rnd, out, deadline):
+                if wc.worker_id == "a":
+                    out["a"] = ({"plen": len(pl_a), "n_samples": 16}, pl_a, good_bn)
+                else:
+                    out["b"] = ({"plen": len(pl_b), "n_samples": 16}, pl_b, good_bn[:-4])
+
+            leader._gather_one = gather_short_bn  # type: ignore[method-assign]
+            rec2 = leader.run_round()
+            assert rec2 is not None
+            assert rec2["participants"] == ["a"]
+            assert leader.workers["b"].alive is False
+        finally:
+            stop.set()
+            for t in responders:
+                t.join(2.0)
+            for s in socks:
+                shutclose(s)
+
+    def test_aborted_round_never_mutates_outer_optimizer_or_ef_state(self, monkeypatch):
+        from sakura.services.federation import leader as leader_mod
+
+        leader = Leader(
+            model_fn=TinyNet, port=0, expected=["a"], codec="int8",
+            outer_opt="delayed_nesterov", outer_delay=2,
+        )
+        leader.outer_m.fill_(0.25)
+        leader.outer_buf.fill_(0.5)
+        leader.ef_bcast.fill_(0.1)
+        leader.outer_steps = {0: 3}
+
+        m_before = leader.outer_m.clone()
+        buf_before = leader.outer_buf.clone()
+        ef_before = leader.ef_bcast.clone()
+        steps_before = dict(leader.outer_steps)
+        anchor_before = leader.anchor.clone()
+        bn_before = leader.bn.clone()
+
+        srv_ctl, cli_ctl = socket.socketpair()
+        srv_d, cli_d = socket.socketpair()
+        try:
+            wc = leader.workers["a"]
+            wc.ctl = srv_ctl
+            wc.data = {0: srv_d}
+            wc.alive = True
+            pl, _, _ = codec_encode(torch.full((leader.fs.numel,), 0.02), None, "int8")
+            bn_bytes = leader.bn.numpy().tobytes()
+            leader._gather_one = lambda w, g, r, out, dl: out.__setitem__(  # type: ignore[method-assign]
+                w.worker_id, ({"plen": len(pl), "n_samples": 8}, pl, bn_bytes)
+            )
+            # Fail after outer_step, during broadcast codec_encode
+            monkeypatch.setattr(
+                leader_mod,
+                "codec_encode",
+                lambda *_a, **_k: (_ for _ in ()).throw(FloatingPointError("injected encode failure")),
+            )
+            rec = leader.run_round()
+            assert rec is None
+            assert leader.round == 0
+            assert torch.equal(leader.outer_m, m_before)
+            assert torch.equal(leader.outer_buf, buf_before)
+            assert torch.equal(leader.ef_bcast, ef_before)
+            assert leader.outer_steps == steps_before
+            assert torch.equal(leader.anchor, anchor_before)
+            assert torch.equal(leader.bn, bn_before)
+        finally:
+            for s in (srv_ctl, cli_ctl, srv_d, cli_d):
+                shutclose(s)
+
+    def test_broadcast_concurrent_drop_never_raises_zero_division(self):
+        leader = Leader(model_fn=TinyNet, port=0, expected=["a"], codec="fp32raw")
+        pl, _, _ = codec_encode(torch.full((leader.fs.numel,), 0.01), None, "fp32raw")
+        bn_bytes = leader.bn.numpy().tobytes()
+        srv_ctl, cli_ctl = socket.socketpair()
+        srv_d, cli_d = socket.socketpair()
+        try:
+            wc = leader.workers["a"]
+            wc.ctl = srv_ctl
+            wc.data = {0: srv_d}
+            wc.alive = True
+            leader._gather_one = lambda w, g, r, out, dl: out.__setitem__(  # type: ignore[method-assign]
+                w.worker_id, ({"plen": len(pl), "n_samples": 8}, pl, bn_bytes)
+            )
+            orig_send = wc.send
+            from sakura.services.federation.transport import FT_BCAST_META
+
+            def drop_on_bcast_meta(ftype, rnd, payload=b""):
+                orig_send(ftype, rnd, payload)
+                if ftype == FT_BCAST_META:
+                    leader._drop(wc)  # clears wc.data = {} & bumps wc.gen mid-broadcast
+
+            wc.send = drop_on_bcast_meta  # type: ignore[method-assign]
+            rec = leader.run_round()
+            assert rec is not None
+            assert leader.round == 1
+            assert wc.alive is False
+        finally:
+            for s in (srv_ctl, cli_ctl, srv_d, cli_d):
+                shutclose(s)
+
+    def test_handshake_rejects_malformed_hello_and_closes_socket(self):
+        import json as _json
+        from sakura.services.federation.transport import FT_HELLO, send_frame
+
+        leader = Leader(model_fn=TinyNet, port=0, expected=["a"], codec="fp32raw")
+        bad_payloads = [
+            b"[1, 2, 3]",  # non-object JSON -> TypeError
+            _json.dumps({"worker_id": "a", "role": "ctl", "last_committed": "nope", "anchor_hash16": "00" * 16}).encode(),
+            _json.dumps({"worker_id": "a", "role": "ctl", "last_committed": 0, "anchor_hash16": "not-hex!"}).encode(),
+            _json.dumps({"worker_id": "a", "role": "ctl", "last_committed": 0, "anchor_hash16": 12345}).encode(),
+        ]
+        for raw in bad_payloads:
+            srv, cli = socket.socketpair()
+            try:
+                send_frame(cli, FT_HELLO, 0, raw)
+                leader._handshake(srv, ("127.0.0.1", 0))
+                assert srv.fileno() == -1
+                assert leader.workers["a"].syncing is False
+            finally:
+                shutclose(srv)
+                shutclose(cli)

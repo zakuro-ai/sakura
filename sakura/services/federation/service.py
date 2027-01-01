@@ -86,6 +86,8 @@ class FederationService(BaseService):
         failover_after: int = 3,
     ) -> None:
         super().__init__()
+        if batch_size < 0:
+            raise ValueError(f"batch_size must be >= 0, got {batch_size}")
         assert mode in ("overlap", "block")
         check_policy(rejoin_momentum, rejoin_momentum_decay)
         assert max_stale_steps is None or max_stale_steps >= 0
@@ -152,6 +154,7 @@ class FederationService(BaseService):
         self._snap_done = threading.Event()
         self._apply_req = threading.Event()
         self._apply_done = threading.Event()
+        self._apply_slice: Tuple[int, int] = (0, 0)
         self._set_req = threading.Event()
         self._set_done = threading.Event()
         self._round_active = threading.Event()
@@ -301,7 +304,8 @@ class FederationService(BaseService):
                 self._rec("snapshot_stall_ms", (time.monotonic() - t0) * 1e3)
             if self._apply_req.is_set():
                 t0 = time.monotonic()
-                self.fs.add_params_from(self.apply_vec)
+                lo, hi = self._apply_slice
+                self.fs.add_params_slice(self.apply_vec, lo, hi)
                 if self._bn_pending is not None:
                     self.fs.set_bn_from(self._bn_pending)
                     self._bn_pending = None
@@ -335,16 +339,25 @@ class FederationService(BaseService):
         what: str,
     ) -> None:
         """Post a request to the training thread and wait for completion.
-        On timeout the request is WITHDRAWN under _svc_lock — acquiring it
-        guarantees any in-flight service has finished."""
+        On timeout, or once the service is stopping, the request is WITHDRAWN
+        under _svc_lock — acquiring it guarantees any in-flight service has
+        finished. on_runtime_shutdown runs ON the training thread, so a request
+        still pending then is never serviced: waiting out `timeout` held the
+        trainer's shutdown for its whole 10 s join."""
         ev_done.clear()
         ev_req.set()
-        if ev_done.wait(timeout):
-            return
+        deadline = time.monotonic() + timeout
+        while True:
+            if ev_done.wait(min(0.05, max(0.0, deadline - time.monotonic()))):
+                return
+            if self._stop.is_set() or time.monotonic() >= deadline:
+                break
         with self._svc_lock:
             ev_req.clear()
             if ev_done.is_set():  # completed in the timeout/lock window
                 return
+        if self._stop.is_set():
+            raise WireDead(f"stopping: {what} withdrawn")
         raise WireDead(f"training thread never serviced {what}")
 
     def _rec(self, key: str, val: float) -> None:
@@ -652,8 +665,8 @@ class FederationService(BaseService):
         upd = apply_round_to_anchor(self.anchor, bytes(buf), self.bcast_codec, lo, hi)
         bn_merged = f32_from(bn_bytes).clone()
         self._bn_anchor = bn_merged
-        self.apply_vec.zero_()
         torch.sub(upd, delta_slice, out=self.apply_vec[lo:hi])
+        self._apply_slice = (lo, hi)
         # SAKURA_BN_EVERY=N: hard-set live BN stats from the merge only every
         # Nth round. At sub-second gaps the per-round hard-set rolls back the
         # current window's BN running-stat progress; the consensus hash uses

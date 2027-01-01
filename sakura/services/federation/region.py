@@ -53,7 +53,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import torch
 
-from .codec import anchor_hash16, apply_round_to_anchor, codec_encode, f32_from
+from .codec import anchor_hash16, apply_round_to_anchor, codec_encode, f32_from, is_lossy
 from .leader import JoinPolicy, Leader
 from .probe import LinkPlan
 from .transport import (
@@ -95,10 +95,6 @@ def round_wire_bytes(rec: Dict[str, Any]) -> int:
     leader of a hierarchy these are the inter-region (WAN) bytes; for a star
     leader whose workers sit in other regions, likewise."""
     return int(sum(rec["bytes_up"].values()) + len(rec["participants"]) * rec["bytes_down"])
-
-
-def _lossy(codec: str) -> bool:
-    return codec in ("int8", "int4") or codec.startswith("topk")
 
 
 class RegionAggregator(Leader):
@@ -230,7 +226,7 @@ class RegionAggregator(Leader):
         from the root by FULL_SYNC, the no-file behaviour."""
         n = self.fs.numel
         try:
-            st = torch.load(path, map_location="cpu")
+            st = torch.load(path, map_location="cpu", weights_only=True)
             reg = st["region"]
             if st["anchor"].numel() != n or reg["g_anchor"].numel() != n:
                 raise ValueError(f"persisted state has {st['anchor'].numel()} params, model {n}")
@@ -253,7 +249,7 @@ class RegionAggregator(Leader):
         self.root_codec = reg.get("root_codec")
         self.root_up_codec = reg.get("root_up_codec")
         ef_up = reg.get("ef_up")
-        if self.root_up_codec is None or not _lossy(self.root_up_codec):
+        if self.root_up_codec is None or not is_lossy(self.root_up_codec):
             self.ef_up = None
         elif ef_up is not None and ef_up.numel() == n:
             self.ef_up = ef_up.clone()
@@ -381,7 +377,7 @@ class RegionAggregator(Leader):
             raise AssertionError("model shape mismatch with root leader")
         if self.root_codec is None:
             self.root_codec = self.root_up_codec = ack["codec"]
-            if _lossy(self.root_codec):
+            if is_lossy(self.root_codec):
                 self.ef_up = torch.zeros(self.fs.numel)
         log.info("%s connected to root at committed=%d", self.aggregator_id, self.g_round)
 
@@ -493,7 +489,7 @@ class RegionAggregator(Leader):
         if up != self.root_up_codec:  # new basis: the old residual is stale
             log.info("%s root upload codec %s -> %s", self.aggregator_id,
                      self.root_up_codec, up)
-            self.ef_up = torch.zeros(self.fs.numel) if _lossy(up) else None
+            self.ef_up = torch.zeros(self.fs.numel) if is_lossy(up) else None
             self.root_up_codec = up
         t0 = time.monotonic()
         drift, bn_now, n = self._snapshot_drift(lo, hi)

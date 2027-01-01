@@ -249,3 +249,248 @@ def test_unknown_or_malformed_kind_rejected(kind):
 
 def test_fp32raw_not_lossy():
     assert not _codec().is_lossy("fp32raw")
+
+
+def test_empty_tensor_codec_roundtrip():
+    c = _codec()
+    empty = torch.empty(0, dtype=torch.float32)
+    for kind in ("int8", "int4", "int2", "topk", "topk2", "fp32raw"):
+        payload, ef_out, contraction = c.codec_encode(empty, None, kind)
+        deq = c.codec_decode(payload, 0, kind)
+        assert deq.numel() == 0
+        assert ef_out.numel() == 0
+        assert contraction == 1.0
+
+
+def test_native_dispatch_requires_zero_copy_buf_entrypoints(monkeypatch):
+    """List-only native entrypoints must be bypassed for vectorized PyTorch;
+    zero-copy *_buf entrypoints must receive contiguous fp32 NumPy arrays."""
+    import numpy as np
+
+    c = _codec()
+    x = torch.randn(c.BUCKET + 17, dtype=torch.float32)
+    ef = torch.randn(c.BUCKET + 17, dtype=torch.float32)
+
+    class _ListOnlyNative:
+        def quantize_int8(self, *_args):
+            raise AssertionError("slow list-based native quantize_int8 must not be called")
+
+        def dequantize_int8(self, *_args):
+            raise AssertionError("slow list-based native dequantize_int8 must not be called")
+
+    monkeypatch.setattr(c, "_native_federation", lambda: _ListOnlyNative())
+    payload, ef_out, _ = c.quantize_int8(x, ef)
+    deq = c.dequantize_int8(payload, x.numel())
+    assert torch.allclose(deq + ef_out, x + ef, atol=1e-6)
+
+    seen = []
+    n_buckets = (x.numel() + c.BUCKET - 1) // c.BUCKET
+    valid_payload = b"\x00" * (n_buckets * (4 + c.BUCKET))
+
+    class _BufNative:
+        def quantize_int8_buf(self, x_arr, ef_arr):
+            assert isinstance(x_arr, np.ndarray) and x_arr.dtype == np.float32
+            assert isinstance(ef_arr, np.ndarray) and ef_arr.dtype == np.float32
+            assert x_arr.flags.c_contiguous and ef_arr.flags.c_contiguous
+            seen.append("enc")
+            return valid_payload, np.ones_like(x_arr), 0.75
+
+        def dequantize_int8_buf(self, buf, numel):
+            assert isinstance(buf, bytes) and numel == x.numel()
+            seen.append("dec")
+            return np.full(numel, 2.5, dtype=np.float32)
+
+    monkeypatch.setattr(c, "_native_federation", lambda: _BufNative())
+    p, ef_buf, ctr = c.quantize_int8(x, ef)
+    out = c.dequantize_int8(p, x.numel())
+    assert seen == ["enc", "dec"]
+    assert p == valid_payload and ctr == 0.75
+    assert torch.equal(ef_buf, torch.ones_like(x))
+    assert torch.equal(out, torch.full_like(x, 2.5))
+
+
+def test_merge_bn_pooled_zero_nan_and_negative_weights_fallback():
+    c = _codec()
+    mean_mask = torch.tensor([True, True, False, False])
+    var_mask = ~mean_mask
+    v1 = torch.tensor([1.0, 3.0, 0.5, 1.5])
+    v2 = torch.tensor([3.0, 5.0, 1.5, 2.5])
+
+    expected = c.merge_bn_pooled([v1, v2], [0.5, 0.5], mean_mask, var_mask)
+    for bad_ws in ([0.0, 0.0], [float("nan"), 1.0], [-1.0, 2.0], []):
+        got = c.merge_bn_pooled([v1, v2], bad_ws, mean_mask, var_mask)
+        assert torch.allclose(got, expected, atol=1e-6), bad_ws
+
+
+def test_add_params_slice_matches_add_params_from_across_arbitrary_splits():
+    """add_params_slice must be bit-for-bit identical to add_params_from across
+    arbitrary shard boundaries, including mid-tensor splits and channels_last."""
+    c = _codec()
+
+    def make_model(channels_last=False):
+        torch.manual_seed(11)
+        m = torch.nn.Sequential(
+            torch.nn.Conv2d(3, 5, 3),
+            torch.nn.BatchNorm2d(5),
+            torch.nn.Flatten(),
+            torch.nn.Linear(5, 7),
+        )
+        if channels_last:
+            m[0] = m[0].to(memory_format=torch.channels_last)
+        return m
+
+    for channels_last in (False, True):
+        m_ref = make_model(channels_last=channels_last)
+        m_slc = make_model(channels_last=channels_last)
+        fs_ref = c.FlatState(m_ref)
+        fs_slc = c.FlatState(m_slc)
+        n = fs_ref.numel
+        g = torch.Generator().manual_seed(19)
+        flat = torch.randn(n, generator=g, dtype=torch.float32) * 0.1
+
+        # Full update via add_params_from vs arbitrary jagged splits (mid-tensor!)
+        fs_ref.add_params_from(flat)
+        cuts = sorted(
+            {0, 1, 3, fs_slc.offsets[2] + 17, fs_slc.offsets[4] + 2, n - 3, n}
+        )
+        for lo, hi in zip(cuts[:-1], cuts[1:]):
+            # Poison outside [lo:hi] with NaNs to prove add_params_slice never reads it
+            poisoned = torch.full((n,), float("nan"), dtype=torch.float32)
+            poisoned[lo:hi].copy_(flat[lo:hi])
+            fs_slc.add_params_slice(poisoned, lo, hi)
+        # Empty slice must be a no-op
+        fs_slc.add_params_slice(torch.full((n,), float("nan")), 5, 5)
+
+        for p_ref, p_slc in zip(fs_ref.params, fs_slc.params):
+            assert torch.equal(p_ref, p_slc)
+            assert p_ref.stride() == p_slc.stride()
+
+    # Single partial slice equivalence against masked add_params_from
+    m_ref = make_model()
+    m_slc = make_model()
+    fs_ref = c.FlatState(m_ref)
+    fs_slc = c.FlatState(m_slc)
+    n = fs_ref.numel
+    lo, hi = 3, fs_ref.offsets[2] + 17
+    flat = torch.randn(n, dtype=torch.float32)
+    masked = torch.zeros(n, dtype=torch.float32)
+    masked[lo:hi].copy_(flat[lo:hi])
+    fs_ref.add_params_from(masked)
+    fs_slc.add_params_slice(flat, lo, hi)
+    for p_ref, p_slc in zip(fs_ref.params, fs_slc.params):
+        assert torch.equal(p_ref, p_slc)
+
+    with pytest.raises(ValueError):
+        fs_slc.add_params_slice(flat, -1, 4)
+    with pytest.raises(ValueError):
+        fs_slc.add_params_slice(flat, 4, 2)
+    with pytest.raises(ValueError):
+        fs_slc.add_params_slice(flat, 0, n + 1)
+    with pytest.raises(ValueError):
+        fs_slc.add_params_slice(torch.zeros(n - 1), 0, 1)
+
+
+def test_flat_state_deduplicates_tied_weights_and_bn_bufs():
+    """Tied weights (e.g. GPT-2 wte/lm_head) must appear once in FlatState so
+    add_params_from and add_params_slice never double-update them."""
+    c = _codec()
+
+    class TiedLM(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.wte = torch.nn.Embedding(32, 8)
+            self.proj = torch.nn.Linear(8, 8, bias=False)
+            self.lm_head = torch.nn.Linear(8, 32, bias=False)
+            self.lm_head.weight = self.wte.weight
+            self.bn1 = torch.nn.BatchNorm1d(8)
+            self.bn2 = self.bn1
+
+    m = TiedLM()
+    fs = c.FlatState(m)
+    unique_params = list(m.parameters())
+    assert len(fs.params) == len(unique_params)
+    assert fs.numel == sum(p.numel() for p in unique_params)
+    # Preserves first sorted state_dict key ("lm_head.weight" < "wte.weight")
+    assert "lm_head.weight" in fs.param_keys
+    assert "wte.weight" not in fs.param_keys
+    # Shared BN buffers also deduplicated (only bn1.*, not bn2.*)
+    assert fs.bn_numel == 16
+    assert all(k.startswith("bn1.") for k in fs.bn_keys)
+
+    before = m.wte.weight.detach().clone()
+    delta = torch.ones(fs.numel, dtype=torch.float32)
+    fs.add_params_from(delta)
+    assert torch.allclose(m.wte.weight.detach() - before, torch.ones_like(before))
+
+    # Same 1x guarantee across arbitrary sharded slices
+    before2 = m.wte.weight.detach().clone()
+    for rnd in range(1, 5):
+        lo, hi = c.shard_bounds(rnd, fs.numel, 4)
+        fs.add_params_slice(delta, lo, hi)
+    assert torch.allclose(m.wte.weight.detach() - before2, torch.ones_like(before2))
+
+
+def test_shard_bounds_clamps_lo_and_validates_inputs():
+    c = _codec()
+    bounds = [c.shard_bounds(r, numel=5, shards=4) for r in range(1, 5)]
+    assert bounds == [(0, 2), (2, 4), (4, 5), (5, 5)]
+    assert all(0 <= lo <= hi <= 5 for lo, hi in bounds)
+    assert c.shard_bounds(1, numel=0, shards=4) == (0, 0)
+    for bad_shards in (0, -2, True, False):
+        with pytest.raises(ValueError, match="shards"):
+            c.shard_bounds(1, numel=10, shards=bad_shards)
+    for bad_numel in (-1, -100, True, False):
+        with pytest.raises(ValueError, match="numel"):
+            c.shard_bounds(1, numel=bad_numel, shards=2)
+
+
+def test_dequantize_validates_wire_lengths_and_topk_bounds(monkeypatch):
+    import numpy as np
+
+    c = _codec()
+    monkeypatch.setattr(c, "_native_federation", lambda: None)
+
+    x = torch.randn(100, dtype=torch.float32)
+    for kind in ("int8", "int4", "int2", "topk", "topk2", "fp32raw"):
+        payload, _, _ = c.codec_encode(x, None, kind)
+        # Truncated and oversized payloads must be rejected
+        with pytest.raises(ValueError):
+            c.codec_decode(payload[:-1], x.numel(), kind)
+        with pytest.raises(ValueError):
+            c.codec_decode(payload + b"\x00", x.numel(), kind)
+        with pytest.raises(ValueError):
+            c.codec_decode(payload, -1, kind)
+        with pytest.raises(ValueError):
+            c.codec_decode(b"\x01\x02\x03\x04\x05", 0, kind)
+
+    # topk / topk2: k out of [1, BUCKET] and idx >= BUCKET must be rejected
+    for kind in ("topk", "topk2"):
+        with pytest.raises(ValueError, match="short"):
+            c.codec_decode(b"\x01\x02", 10, kind)
+        for bad_k in (0, c.BUCKET + 1):
+            bad_hdr = np.uint32(bad_k).tobytes() + b"\x00" * 64
+            with pytest.raises(ValueError, match="out of range"):
+                c.codec_decode(bad_hdr, 10, kind)
+        # Craft exact-length payload with k=1 and out-of-range index == BUCKET
+        scale = np.ones(1, dtype=np.float32).tobytes()
+        bad_idx = np.array([c.BUCKET], dtype=np.uint16).tobytes()
+        val_bytes = np.array([1], dtype=np.int8).tobytes() if kind == "topk" else b"\x01"
+        crafted = np.uint32(1).tobytes() + scale + bad_idx + val_bytes
+        with pytest.raises(ValueError, match="index out of range"):
+            c.codec_decode(crafted, 10, kind)
+
+
+def test_merge_bn_pooled_rejects_nonfinite_and_mismatched_shapes():
+    c = _codec()
+    mean_mask = torch.tensor([True, False])
+    var_mask = ~mean_mask
+    good = torch.tensor([1.0, 0.5])
+    for bad in (
+        torch.tensor([float("nan"), 0.5]),
+        torch.tensor([1.0, float("inf")]),
+        torch.tensor([1e30, 1.0]),  # m*m overflows to inf in second moment
+    ):
+        with pytest.raises(FloatingPointError):
+            c.merge_bn_pooled([good, bad], [0.5, 0.5], mean_mask, var_mask)
+    with pytest.raises(ValueError, match="shape"):
+        c.merge_bn_pooled([good, torch.tensor([1.0, 0.5, 0.5])], [0.5, 0.5], mean_mask, var_mask)

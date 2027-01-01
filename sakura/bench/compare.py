@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from typing import Iterable, List
+from typing import Iterable, List, Optional
 
 from sakura.bench.harness import RunReport
 
@@ -15,6 +15,10 @@ def load_reports(paths: Iterable[str]) -> List[RunReport]:
     return out
 
 
+def _opt(v: Optional[float], fmt: str) -> str:
+    return "" if v is None else fmt.format(v)
+
+
 def render_markdown_table(reports: list[RunReport]) -> str:
     """Render a side-by-side markdown table of reports."""
     if not reports:
@@ -22,7 +26,7 @@ def render_markdown_table(reports: list[RunReport]) -> str:
     headers = ["workload", "framework", "services", "elapsed_secs",
                "samples_per_sec", "tokens_per_sec",
                "gpu_util_mean_pct", "peak_gpu_mem_mb", "gpu_mem_used_peak_mb",
-               "reached_target"]
+               "reached_target", "eval_lag_p50_steps", "eval_lag_p95_steps", "eval_duty_cycle"]
     metric_names = sorted({k for r in reports for k in r.final_metrics.keys()})
     headers.extend(metric_names)
     rows = []
@@ -39,6 +43,9 @@ def render_markdown_table(reports: list[RunReport]) -> str:
             f"{r.peak_gpu_mem_mb:.0f}",
             f"{r.gpu_mem_used_peak_mb:.0f}",
             "" if r.reached_target is None else str(r.reached_target),
+            _opt(r.eval_lag_steps_median, "{:.1f}"),
+            _opt(r.eval_lag_steps_p95, "{:.1f}"),
+            _opt(r.eval_duty_cycle, "{:.3f}"),
         ]
         for m in metric_names:
             v = r.final_metrics.get(m)
@@ -67,7 +74,17 @@ def speedup_summary(baseline: RunReport, sakura: RunReport) -> str:
         f"({factor:.2f}x; baseline={baseline.elapsed_secs:.2f}s, "
         f"sakura={sakura.elapsed_secs:.2f}s) | {tok_part} | "
         f"gpu-util {baseline.gpu_util_mean_pct:.0f}%->{sakura.gpu_util_mean_pct:.0f}%"
-    )
+    ) + _eval_part(sakura)
+
+
+def _eval_part(r: RunReport) -> str:
+    """`` | eval lag p50/p95 <a>/<b> steps, duty <c>`` when the run had async eval, else nothing."""
+    if r.eval_lag_steps_median is None and r.eval_duty_cycle is None:
+        return ""
+    return (f" | eval lag p50/p95 {_opt(r.eval_lag_steps_median, '{:.1f}') or 'n/a'}/"
+            f"{_opt(r.eval_lag_steps_p95, '{:.1f}') or 'n/a'} steps, "
+            f"duty {_opt(r.eval_duty_cycle, '{:.3f}') or 'n/a'}, "
+            f"trainer blocked {_opt(r.eval_trainer_blocked_s, '{:.3f}') or 'n/a'} s")
 
 
 __all__ = ["load_reports", "render_markdown_table", "speedup_summary"]

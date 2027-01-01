@@ -1,12 +1,15 @@
 """ProcessDispatcher — persistent spawned worker with shared-memory tensor transfer."""
 from __future__ import annotations
 
+import os
+import signal
+import threading
 import time
 
 import pytest
 import torch
 
-from sakura.dispatch import ProcessDispatcher, worker_state
+from sakura.dispatch import ProcessDispatcher, WorkerLostError, worker_state
 
 
 def _double(x):
@@ -199,3 +202,147 @@ def test_construction_does_not_block_on_a_large_initializer_payload():
         assert built < 1.5, built  # constructing must not wait for the child's imports
     finally:
         d.shutdown()
+
+
+# ---------------------------------------------------------------- respawn (#248)
+
+
+def _wait_for(cond, timeout=60.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if cond():
+            return
+        time.sleep(0.05)
+    raise AssertionError("condition not met in time")
+
+
+class _RecordingEvent(threading.Event):
+    """Stands in for the dispatcher's closing event: records each backoff it is asked to wait."""
+
+    def __init__(self):
+        super().__init__()
+        self.waits = []
+
+    def wait(self, timeout=None):
+        if timeout is not None:
+            self.waits.append(timeout)
+        return super().wait(0 if timeout is not None else None)
+
+
+def test_a_dead_worker_is_respawned_and_runs_the_initializer_again():
+    d = ProcessDispatcher(initializer=_init, initargs=(3,), restart_backoff_s=0.05)
+    try:
+        d.wait_ready(120)
+        first_pid = d.stats()["pid"]
+        running = d.submit(_busy, 30)
+        time.sleep(0.3)
+        os.kill(first_pid, signal.SIGKILL)
+        with pytest.raises(WorkerLostError, match="died"):
+            running.result(30)
+        assert d.submit(_use_state, 7).result(120).value == 21  # the new worker has the initializer state
+        stats = d.stats()
+        assert stats["restarts"] == 1 and stats["pid"] != first_pid and stats["alive"]
+    finally:
+        d.shutdown(timeout_s=5)
+
+
+def test_with_no_restarts_left_every_call_fails_fast():
+    d = ProcessDispatcher(max_restarts=0)
+    try:
+        d.wait_ready(120)
+        os.kill(d.stats()["pid"], signal.SIGKILL)
+        _wait_for(lambda: d.stats()["gave_up"])
+        with pytest.raises(WorkerLostError, match="max_restarts=0"):
+            d.submit(_double, 1).result(5)
+        assert d.stats()["restarts"] == 0
+    finally:
+        d.shutdown(timeout_s=5)
+
+
+def test_the_respawn_backoff_doubles_until_a_call_succeeds():
+    d = ProcessDispatcher(restart_backoff_s=0.05, max_backoff_s=0.15)
+    d._closing = _RecordingEvent()
+    try:
+        d.wait_ready(120)
+        for n in (1, 2, 3):  # three deaths in a row, no call in between
+            os.kill(d.stats()["pid"], signal.SIGKILL)
+            _wait_for(lambda n=n: d.stats()["restarts"] == n and d.stats()["alive"])
+        assert d.submit(_double, 4).result(120).value == 8
+        os.kill(d.stats()["pid"], signal.SIGKILL)
+        _wait_for(lambda: d.stats()["restarts"] == 4)
+        assert d._closing.waits == [0.05, 0.1, 0.15, 0.05]  # doubled, capped, reset by the success
+    finally:
+        d.shutdown(timeout_s=5)
+
+
+def test_respawn_backoff_caps_exponent_without_overflow():
+    d = ProcessDispatcher(max_restarts=None, restart_backoff_s=0.5, max_backoff_s=30.0)
+    rec = _RecordingEvent()
+    d._closing = rec
+    try:
+        d.wait_ready(120)
+        d._deaths_in_a_row = 2000  # 2 ** 2000 * 0.5 would raise OverflowError without cap
+        rec.set()  # return immediately from wait() without spawning another worker
+        assert d._respawn() is False
+        assert rec.waits == [30.0]
+    finally:
+        d.shutdown(timeout_s=5)
+
+
+def test_submit_checks_closed_and_gave_up_before_packing_shm(monkeypatch):
+    import sakura.dispatch.process as proc_mod
+
+    d = ProcessDispatcher(max_restarts=0)
+    try:
+        d.wait_ready(120)
+        os.kill(d.stats()["pid"], signal.SIGKILL)
+        _wait_for(lambda: d.stats()["gave_up"])
+
+        def _forbid_pack(_obj):
+            raise AssertionError("_pack must not allocate SHM when dispatcher gave up or is closed")
+
+        monkeypatch.setattr(proc_mod, "_pack", _forbid_pack)
+        with pytest.raises(WorkerLostError):
+            d.submit(_double, torch.ones(4)).result(5)
+    finally:
+        d.shutdown(timeout_s=5)
+
+    with pytest.raises(RuntimeError, match="shutdown"):
+        d.submit(_double, torch.ones(4))
+
+
+def test_process_future_releases_shm_payload_and_locks_cancel_vs_set():
+    from sakura.dispatch.process import _ProcessFuture, _pack
+
+    fut = _ProcessFuture()
+    skel, flat = _pack(torch.arange(8, dtype=torch.float32))
+    fut._set(True, ((skel, flat), 123))
+    res1 = fut.result(5)
+    assert fut._payload is None  # SHM flat reference released immediately after unpack
+    res2 = fut.result(5)
+    assert torch.equal(res1.value, res2.value) and res1.elapsed_us == 123
+    assert fut.cancel() is False
+
+    # Cancel before set wins cleanly and ignores later _set
+    fut2 = _ProcessFuture()
+    assert fut2.cancel() is True
+    fut2._set(True, ((skel, flat), 1))
+    assert fut2._payload is None
+    with pytest.raises(RuntimeError, match="cancelled"):
+        fut2.result(5)
+
+
+def test_shutdown_closes_queues_and_kills_sigterm_ignoring_worker():
+    def _ignore_sigterm():
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        time.sleep(60)
+
+    d = ProcessDispatcher()
+    try:
+        d.wait_ready(120)
+        d.submit(_ignore_sigterm)
+        time.sleep(0.3)
+    finally:
+        d.shutdown(timeout_s=0.2)
+    assert not d._proc.is_alive()
+    assert d._req._closed and d._res._closed

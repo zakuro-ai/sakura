@@ -30,6 +30,7 @@ coverage.xml
 *.pyd
 .python-version
 .venv/
+.venv-peft/
 
 # Internal design docs / plans — kept locally, not pushed.
 docs/superpowers/

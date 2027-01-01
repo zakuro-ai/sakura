@@ -69,15 +69,14 @@ def _run_one(config: str, epochs: int, batch_size: int, n_train: int, n_val: int
 
             # Bridge AsyncEval to the workload's eval_fn — same pattern as
             # sakura/bench/__main__._make_async_eval but inlined to avoid
-            # CLI factory dependencies.
-            snapshot: dict = {"state_dict": None, "val_loader": None}
-
-            def evf(epoch, payload):
-                sd = snapshot["state_dict"]; loader = snapshot["val_loader"]
-                if sd is None or loader is None:
+            # CLI factory dependencies. Each eval scores the snapshot submitted
+            # with it (the weights of its own epoch).
+            def evf(epoch, payload, snapshot=None):
+                loader = wl.make_val_loader()
+                if snapshot is None or loader is None:
                     return {"epoch": epoch, "skipped": True}
                 m = wl.make_model()
-                m.load_state_dict(sd)
+                m.load_state_dict(snapshot["state_dict"])
                 # Eval on CPU so it doesn't fight training for the GPU —
                 # this is the entire point of async overlap.
                 m = m.cpu()
@@ -88,7 +87,6 @@ def _run_one(config: str, epochs: int, batch_size: int, n_train: int, n_val: int
             svc = AsyncEval(eval_fn=evf, eval_payload=None,
                             dispatcher=ThreadDispatcher(max_workers=1),
                             max_pending=1, on_backpressure="block")
-            svc._bench_snapshot = snapshot
             services.append(svc)
         runner = SakuraRunner(framework="pytorch-ddp", services=services)
 

@@ -13,7 +13,7 @@ import os
 import time
 from typing import Literal, Optional
 
-from sakura.events import OnTrainBegin, OnTrainStepBegin
+from sakura.events import OnTrainBegin, OnTrainEnd, OnTrainStepBegin, OnTrainStepEnd
 from sakura.service import BaseService
 
 
@@ -39,11 +39,16 @@ class Compile(BaseService):
         os.makedirs(self._cache_dir, exist_ok=True)
         self.compiled_called = False
         self.first_step_secs: Optional[float] = None
+        self._first_step_start: Optional[float] = None
+        self._first_step_done = False
 
     def on_train_begin(self, event: OnTrainBegin) -> None:
         import torch
 
         os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", self._cache_dir)
+        self.first_step_secs = None
+        self._first_step_start = None
+        self._first_step_done = False
         # Mark as "attempted" before the compile call — even if torch.compile
         # falls back to eager (e.g., on CPU with inductor unavailable), we
         # have fulfilled the contract of "attempted to install compile".
@@ -62,12 +67,22 @@ class Compile(BaseService):
             pass
 
     def on_train_step_begin(self, event: OnTrainStepBegin) -> None:
-        if self.first_step_secs is None:
-            self.first_step_secs = time.perf_counter()
-        elif isinstance(self.first_step_secs, float):
-            # Convert "first step start" to "first step duration" lazily — Plan 4
-            # measures this properly with adapter hooks.
-            pass
+        if self._first_step_start is None:
+            self._first_step_start = time.perf_counter()
+            self.first_step_secs = 0.0
+        elif not self._first_step_done:
+            self.first_step_secs = time.perf_counter() - self._first_step_start
+            self._first_step_done = True
+
+    def on_train_step_end(self, event: OnTrainStepEnd) -> None:
+        if self._first_step_start is not None and not self._first_step_done:
+            self.first_step_secs = time.perf_counter() - self._first_step_start
+            self._first_step_done = True
+
+    def on_train_end(self, event: OnTrainEnd) -> None:
+        if self._first_step_start is not None and not self._first_step_done:
+            self.first_step_secs = time.perf_counter() - self._first_step_start
+            self._first_step_done = True
 
 
 __all__ = ["Compile"]

@@ -3,7 +3,8 @@
 Each test asserts the behaviour the roadmap wants, so today it fails and is
 marked ``xfail(strict=True)``. When a later phase closes a gap the test starts
 passing, strict mode turns that into a failure, and the phase PR removes the
-marker. The ``reason`` names the phase issue that closes the gap.
+marker. The ``reason`` names the phase issue that closes the gap. Phase 5 (#248)
+removed the last two markers: every gap encoded here is closed.
 
 Gaps that need hardware or a multi-rank lane (snapshot consistency, sharded
 eval, same-step decisions across DDP ranks) are settled by investigation in
@@ -19,7 +20,6 @@ import threading
 import time
 from typing import Any, Optional
 
-import pytest
 
 from sakura import events
 from sakura.dispatch.base import Dispatcher, Future, Result
@@ -115,7 +115,6 @@ def _run_saturated(on_backpressure: str) -> tuple[AsyncEval, _HoldingDispatcher]
 # ------------------------------------------------------------------- Phase 1
 
 
-@pytest.mark.xfail(strict=True, reason=f"{PHASE1}: no OnTrainStepEnd, no global_step on OnOptimizerStep")
 def test_step_level_events_carry_global_step():
     step_end = getattr(events, "OnTrainStepEnd", None)
     assert step_end is not None, "sakura.events has no OnTrainStepEnd"
@@ -123,7 +122,6 @@ def test_step_level_events_carry_global_step():
     assert "global_step" in {f.name for f in dataclasses.fields(events.OnOptimizerStep)}
 
 
-@pytest.mark.xfail(strict=True, reason=f"{PHASE1}: eval results are tagged by epoch only")
 def test_eval_results_are_tagged_by_global_step():
     assert "global_step" in {f.name for f in dataclasses.fields(OnEpochEnd)}, \
         "OnEpochEnd carries no global_step to tag results with"
@@ -134,7 +132,6 @@ def test_eval_results_are_tagged_by_global_step():
     assert svc.history[0].get("global_step") == 100
 
 
-@pytest.mark.xfail(strict=True, reason=f"{PHASE1}: AsyncEval keeps results in a private _history; no event")
 def test_eval_results_reach_other_services():
     seen: list[Any] = []
 
@@ -156,7 +153,6 @@ def test_eval_results_reach_other_services():
     assert len(seen) == 2, "no OnEvalResult was dispatched to other services"
 
 
-@pytest.mark.xfail(strict=True, reason=f"{PHASE1}: AsyncEval submits a payload fixed at construction")
 def test_async_eval_sees_the_weights_of_the_epoch_it_scores():
     disp = _HoldingDispatcher()
     svc = AsyncEval(eval_fn=_eval_fn, eval_payload={"static": True},
@@ -170,7 +166,6 @@ def test_async_eval_sees_the_weights_of_the_epoch_it_scores():
     assert scored[0] != scored[1], "both epochs were scored against the same fixed payload"
 
 
-@pytest.mark.xfail(strict=True, reason=f"{PHASE1}: AsyncCheckpoint(every='best') reads OnEpochEnd.metrics only")
 def test_best_checkpoint_follows_async_eval(tmp_path):
     def writer(state, path):
         return {"path": str(path)}
@@ -192,12 +187,10 @@ def test_best_checkpoint_follows_async_eval(tmp_path):
 # ------------------------------------------------------------------- Phase 2
 
 
-@pytest.mark.xfail(strict=True, reason=f"{PHASE2}: the runtime has no command path back to the trainer")
 def test_runtime_accepts_commands():
     assert callable(getattr(SakuraRuntime, "issue", None)), "SakuraRuntime.issue is missing"
 
 
-@pytest.mark.xfail(strict=True, reason=f"{PHASE2}: nothing records or replays decisions")
 def test_runtime_can_replay_a_command_log(tmp_path):
     log = tmp_path / "commands.jsonl"
     log.write_text("")
@@ -208,20 +201,17 @@ def test_runtime_can_replay_a_command_log(tmp_path):
 # ------------------------------------------------------------------- Phase 3
 
 
-@pytest.mark.xfail(strict=True, reason=f"{PHASE3}: AsyncEval fires on epoch_end + every N epochs only")
 def test_async_eval_has_step_and_time_triggers():
     params = inspect.signature(AsyncEval).parameters
     assert "every_steps" in params and "every_seconds" in params
 
 
-@pytest.mark.xfail(strict=True, reason=f"{PHASE3}: a full queue drops the newest eval, not the stale one")
 def test_backpressure_keeps_the_newest_snapshot():
     svc, _ = _run_saturated("skip")
     assert 2 not in _skipped_epochs(svc), \
         f"newest epoch 2 was dropped (skipped={_skipped_epochs(svc)})"
 
 
-@pytest.mark.xfail(strict=True, reason=f"{PHASE3}: on_backpressure='queue' acts as 'skip' in async mode")
 def test_queue_backpressure_differs_from_skip():
     q, _ = _run_saturated("queue")
     s, _ = _run_saturated("skip")
@@ -235,23 +225,23 @@ def _never_resolves(*_a, **_k) -> dict[str, Any]:
     return {}
 
 
-@pytest.mark.xfail(strict=True, reason=f"{PHASE5}: on_train_end waits forever on an eval that never resolves")
 def test_train_end_does_not_hang_when_the_eval_worker_is_gone():
     disp = _HoldingDispatcher()  # never released: a worker that died mid-eval
+    # The drain bound is a knob (default 600 s, so a slow real eval is not cut short); 1 s keeps this test short.
     svc = AsyncEval(eval_fn=_never_resolves, eval_payload=None,
-                    dispatcher=disp, adaptive=False)
+                    dispatcher=disp, adaptive=False, drain_timeout_s=1.0)
     svc.on_epoch_end(_epoch_end(0))
     t = threading.Thread(target=svc.on_train_end, args=(_train_end(),), daemon=True)
     t.start()
     t.join(timeout=3.0)
     assert not t.is_alive(), "on_train_end is still blocked on the lost eval"
+    assert [g["reason"] for g in svc.coverage_gaps] == ["drain_timeout"], "the lost eval is not recorded as a gap"
 
 
 def _double(x):
     return x * 2
 
 
-@pytest.mark.xfail(strict=True, reason=f"{PHASE5}: ProcessDispatcher has no respawn; later submits never resolve")
 def test_process_dispatcher_recovers_after_worker_death():
     from sakura.dispatch import ProcessDispatcher
 

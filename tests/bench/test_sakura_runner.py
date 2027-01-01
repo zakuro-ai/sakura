@@ -48,6 +48,33 @@ def test_sakura_runner_telemetry_observes_events():
     assert any(r["event"] == "OnEpochEnd" for r in sink)
 
 
+def test_sakura_runner_raw_loop_emits_a_step_end_per_batch():
+    """The raw-PyTorch loop calls DDPAdapter.on_train_step_end after every batch: global_step counts the optimizer
+    steps, samples_seen the samples, and the loss is the unscaled one, detached."""
+    from sakura.service import BaseService
+
+    class _Steps(BaseService):
+        name = "steps"
+        priority = 10
+
+        def __init__(self):
+            super().__init__()
+            self.seen: list = []
+
+        def on_train_step_end(self, event):
+            self.seen.append((event.step, event.global_step, event.samples_seen, event.loss))
+
+        def on_epoch_end(self, event):
+            self.seen.append(("epoch", event.global_step))
+
+    rec = _Steps()
+    SakuraRunner(framework="pytorch-ddp", services=[rec], warmup_steps=0).run(_make_synthetic_workload())
+    assert [r[:3] for r in rec.seen[:2]] == [(0, 1, 4), (1, 2, 8)]
+    assert rec.seen[2] == ("epoch", 2)
+    loss = rec.seen[0][3]
+    assert isinstance(loss, torch.Tensor) and loss.ndim == 0 and not loss.requires_grad
+
+
 def test_sakura_runner_lightning_telemetry_observes_events():
     """SakuraRunner with framework='lightning' installs LightningAdapter and observes events."""
     pytest.importorskip("lightning")

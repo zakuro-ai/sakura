@@ -100,7 +100,10 @@ def antithetic_perturbation(
 
 def centered_ranks(f: torch.Tensor) -> torch.Tensor:
     """Map fitness values to centered ranks in ``[-0.5, 0.5]`` (ties broken by
-    order, which is deterministic for a deterministic input)."""
+    order, which is deterministic for a deterministic input). Raises
+    ``ValueError`` if any fitness value is non-finite (NaN or ±Inf)."""
+    if not bool(torch.isfinite(f).all()):
+        raise ValueError("centered_ranks requires finite fitness values")
     n = f.numel()
     if n < 2:
         return torch.zeros_like(f, dtype=torch.float32)
@@ -121,18 +124,73 @@ def es_gradient(
     ``g = 1 / (2 P σ) · Σ_k (f⁺_k − f⁻_k) E_k`` over ``P`` antithetic pairs,
     with fitness optionally replaced by population-wide centered ranks.
     Deterministic in its inputs: every node that sees the same seeds and
-    fitness values computes the same tensor."""
+    fitness values computes the same tensor.
+
+    Uses chunked batched BLAS GEMM (``addmm_``) directly into per-layer slices
+    of ``g`` without materialising ``P`` dense ``(m, n)`` matrices."""
     if not pairs:
         raise ValueError("es_gradient needs at least one pair")
+    if rank < 1:
+        raise ValueError(f"rank must be >= 1, got {rank}")
+    if not math.isfinite(sigma) or sigma <= 0.0:
+        raise ValueError(f"sigma must be finite and > 0, got {sigma}")
     f = torch.tensor([[fp, fm] for _, fp, fm in pairs], dtype=torch.float32)
+    if not bool(torch.isfinite(f).all()):
+        raise ValueError("es_gradient requires finite fitness values")
     if shape_fitness:
         f = centered_ranks(f)
     numel = sum(math.prod(s) for s in shapes)
-    g = torch.zeros(numel)
-    for (seed, _, _), (fp, fm) in zip(pairs, f.tolist()):
-        w = fp - fm
-        if w != 0.0:
-            g.add_(lowrank_perturbation(seed, shapes, rank), alpha=w)
+    g = torch.zeros(numel, dtype=torch.float32)
+    active = [
+        (int(seed), fp - fm)
+        for (seed, _, _), (fp, fm) in zip(pairs, f.tolist())
+        if fp != fm
+    ]
+    if not active or numel == 0:
+        return g
+
+    # Bound chunk width so C * rank stays in a BLAS-friendly, low-memory window.
+    chunk_size = max(1, min(len(active), 32, max(1, 256 // rank)))
+    inv_sqrt_r = 1.0 / math.sqrt(rank)
+
+    for start in range(0, len(active), chunk_size):
+        chunk = active[start : start + chunk_size]
+        c = len(chunk)
+        gens = [torch.Generator().manual_seed(seed) for seed, _ in chunk]
+        w_chunk = torch.tensor([w for _, w in chunk], dtype=torch.float32)
+        off = 0
+        for shape in shapes:
+            sn = math.prod(shape)
+            if len(shape) < 2:
+                if sn > 0:
+                    g_slice = g[off : off + sn]
+                    vec_buf = torch.empty(sn, dtype=torch.float32)
+                    for gen, (_, w) in zip(gens, chunk):
+                        torch.randn(sn, generator=gen, out=vec_buf)
+                        g_slice.add_(vec_buf, alpha=w)
+                off += sn
+                continue
+            m = shape[0]
+            n = sn // m if m > 0 else math.prod(shape[1:])
+            if sn == 0:
+                # Preserve per-seed RNG stream position for subsequent shapes.
+                for gen in gens:
+                    if m > 0:
+                        torch.randn((m, rank), generator=gen)
+                    if n > 0:
+                        torch.randn((n, rank), generator=gen)
+                continue
+            a_buf = torch.empty((c, m, rank), dtype=torch.float32)
+            b_buf = torch.empty((c, n, rank), dtype=torch.float32)
+            for k, gen in enumerate(gens):
+                torch.randn((m, rank), generator=gen, out=a_buf[k])
+                torch.randn((n, rank), generator=gen, out=b_buf[k])
+            a_buf.mul_(w_chunk[:, None, None])
+            a_cat = a_buf.permute(1, 0, 2).reshape(m, c * rank)
+            b_cat_t = b_buf.transpose(1, 2).reshape(c * rank, n)
+            g[off : off + sn].view(m, n).addmm_(a_cat, b_cat_t, alpha=inv_sqrt_r)
+            off += sn
+
     return g.div_(2.0 * len(pairs) * sigma)
 
 

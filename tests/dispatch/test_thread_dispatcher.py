@@ -101,3 +101,60 @@ def test_max_workers_bounds_in_flight():
     assert f1.result(timeout=2.0).value == 1
     assert f2.result(timeout=2.0).value == 2
     disp.shutdown()
+
+
+def test_elapsed_us_recorded_at_completion_not_result_call():
+    disp = ThreadDispatcher(max_workers=1)
+    try:
+        fut = disp.submit(lambda: 42)
+        deadline = time.monotonic() + 2.0
+        while not fut.done() and time.monotonic() < deadline:
+            time.sleep(0.002)
+        assert fut.done() is True
+        time.sleep(0.15)
+        r1 = fut.result()
+        time.sleep(0.05)
+        r2 = fut.result()
+        assert r1.value == 42 and r2.value == 42
+        assert r1.elapsed_us == r2.elapsed_us
+        assert r1.elapsed_us < 100_000, f"elapsed_us={r1.elapsed_us} included post-completion wait"
+    finally:
+        disp.shutdown()
+
+
+def test_shutdown_honors_timeout_s_with_hung_worker():
+    disp = ThreadDispatcher(max_workers=1)
+    started = threading.Event()
+    release = threading.Event()
+
+    def hung():
+        started.set()
+        release.wait(timeout=5.0)
+        return "done"
+
+    try:
+        disp.submit(hung)
+        assert started.wait(timeout=2.0)
+        t0 = time.perf_counter()
+        disp.shutdown(timeout_s=0.05)
+        dt = time.perf_counter() - t0
+        assert dt < 0.5, f"shutdown blocked for {dt:.2f}s despite timeout_s=0.05"
+    finally:
+        release.set()
+
+
+def test_submit_timeout_ms_enforced_and_validated():
+    disp = ThreadDispatcher(max_workers=1)
+    release = threading.Event()
+    try:
+        for bad in (0, -10, True):
+            with pytest.raises(ValueError, match="timeout_ms"):
+                disp.submit(lambda: 1, timeout_ms=bad)  # type: ignore[arg-type]
+        fut = disp.submit(lambda: release.wait(timeout=5.0), timeout_ms=40)
+        t0 = time.perf_counter()
+        with pytest.raises(TimeoutError):
+            fut.result()
+        assert time.perf_counter() - t0 < 0.5
+    finally:
+        release.set()
+        disp.shutdown(timeout_s=1.0)

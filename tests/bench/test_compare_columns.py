@@ -58,3 +58,16 @@ def test_speedup_summary_zero_tokens_back_compat():
     assert "2.00x" in s and "tokens/sec n/a" in s and "infx" not in s
     # gpu-util segment still rendered for the legacy/zero path (both sides 0.0)
     assert "gpu-util 0%->0%" in s
+
+
+def test_eval_lag_and_duty_columns():
+    base = RunReport(workload="w", framework="pytorch-ddp", elapsed_secs=10.0)
+    sak = RunReport(workload="w", framework="pytorch-ddp", elapsed_secs=9.0, sakura_services=["async_eval"],
+                    eval_lag_steps_median=3.0, eval_lag_steps_p95=7.5, eval_duty_cycle=0.125)
+    tbl = render_markdown_table([base, sak])
+    header = tbl.splitlines()[0]
+    for col in ("eval_lag_p50_steps", "eval_lag_p95_steps", "eval_duty_cycle"):
+        assert col in header
+    assert "| 3.0 | 7.5 | 0.125 |" in tbl.splitlines()[-1]
+    assert "eval lag p50/p95 3.0/7.5 steps, duty 0.125" in speedup_summary(base, sak)
+    assert "eval lag" not in speedup_summary(base, base)  # no async eval, no eval segment

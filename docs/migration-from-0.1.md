@@ -81,6 +81,9 @@ Notable changes:
   worker via `AsyncEval`, which receives a cloudpickled `eval_fn`. You decide
   inside `eval_fn` how to reconstruct/run the model.
 - `model_path` becomes `AsyncCheckpoint(dir=..., every="best")`.
+- `AsyncCheckpoint` retains the last three successfully saved checkpoints by
+  default. Check `rt.find("async_checkpoint").history` for entries with
+  `failed=True` (each includes `epoch`, `path`, and exception type `reason`).
 - `trainer.history` becomes `async_eval.history`. `trainer.best_val_loss` is
   derivable from the same.
 
@@ -188,7 +191,8 @@ with SakuraRuntime() as rt:
     adapter.on_train_begin(model, optimizer, train_loader)
     for epoch in range(num_epochs):
         adapter.on_epoch_begin(epoch)
-        # ... your training step + per-step adapter.on_train_step_begin / on_optimizer_step ...
+        # ... your training step + per-step adapter.on_train_step_begin / on_optimizer_step /
+        #     on_train_step_end(step, loss=loss.detach(), batch_size=len(y)) ...
         adapter.on_epoch_end(epoch, model, optimizer, metrics={})
     adapter.on_train_end(model)
 ```

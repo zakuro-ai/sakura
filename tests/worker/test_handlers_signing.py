@@ -153,3 +153,33 @@ def test_handle_exec_cloudpickled_rejects_wrong_key(monkeypatch):
     monkeypatch.setattr(signing_mod.cloudpickle, "loads", _spy)
     with pytest.raises(signing.SignatureError):
         handle_exec_cloudpickled([], aux)
+
+
+def test_tensors_to_arrays_rejects_unknown_dtype_and_preserves_zero_d():
+    import numpy as np
+
+    from sakura.worker.handlers import _tensors_to_arrays
+
+    scalar = np.array(3.5, dtype=np.float32)
+    out = _tensors_to_arrays([{"shape": [], "dtype_id": 0, "device_id": 0, "data": scalar.tobytes()}])
+    assert out[0].shape == () and out[0].ndim == 0 and out[0].dtype == np.float32 and float(out[0]) == 3.5
+
+    with pytest.raises(ValueError, match="unsupported wire tensor dtype_id"):
+        _tensors_to_arrays([{"shape": [2], "dtype_id": 99, "device_id": 0, "data": b"\x00\x00"}])
+
+
+def test_handle_exec_cloudpickled_honours_arg_order(monkeypatch):
+    import numpy as np
+
+    monkeypatch.setenv(signing.KEY_ENV_VAR, KEY.hex())
+
+    def _pair(label, arr, scale):
+        return (label, tuple(arr.shape), float(arr.sum()) * scale)
+
+    arr = np.array([2.0, 3.0], dtype=np.float32)
+    spec = {"fn": _pair, "args": ("x", 10), "kwargs": {}, "arg_order": (False, True, False)}
+    aux = signing.sign(cloudpickle.dumps(spec), key=KEY)
+    tensors = [{"shape": [2], "dtype_id": 0, "device_id": 0, "data": arr.tobytes()}]
+    _, out_aux = handle_exec_cloudpickled(tensors, aux)
+    res = result_codec.decode(signing.verify(out_aux, key=KEY, kind=signing.KIND_RESULT, bound_to=signing.nonce_of(aux)))
+    assert res == ("x", (2,), 50.0)

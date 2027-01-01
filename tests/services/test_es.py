@@ -142,6 +142,104 @@ def test_centered_ranks():
     es = _es()
     r = es.centered_ranks(torch.tensor([3.0, -1.0, 10.0, 0.0]))
     assert torch.allclose(r, torch.tensor([1 / 6, -0.5, 0.5, -1 / 6]))
+    assert torch.equal(es.centered_ranks(torch.tensor([5.0])), torch.tensor([0.0]))
+    assert torch.equal(es.centered_ranks(torch.empty(0)), torch.empty(0))
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        [1.0, float("nan"), 2.0],
+        [1.0, float("inf"), 2.0],
+        [1.0, float("-inf"), 2.0],
+        [float("nan")],
+        [float("inf")],
+    ],
+)
+def test_centered_ranks_rejects_non_finite_fitness(values):
+    es = _es()
+    with pytest.raises(ValueError, match="finite"):
+        es.centered_ranks(torch.tensor(values, dtype=torch.float32))
+
+
+@pytest.mark.parametrize("shape_fitness", [True, False])
+@pytest.mark.parametrize(
+    "bad_pair",
+    [
+        (float("nan"), 0.0),
+        (0.0, float("nan")),
+        (float("inf"), 0.0),
+        (0.0, float("-inf")),
+    ],
+)
+def test_es_gradient_rejects_non_finite_fitness(shape_fitness, bad_pair):
+    es = _es()
+    pairs = [(es.member_seed(1, 0, 0, 0), 1.0, 0.5), (es.member_seed(1, 0, 0, 1), *bad_pair)]
+    with pytest.raises(ValueError, match="finite"):
+        es.es_gradient(pairs, SHAPES, rank=2, sigma=0.1, shape_fitness=shape_fitness)
+
+
+@pytest.mark.parametrize("bad_sigma", [0.0, -0.1, float("nan"), float("inf"), float("-inf")])
+def test_es_gradient_rejects_invalid_sigma(bad_sigma):
+    es = _es()
+    pairs = [(es.member_seed(1, 0, 0, 0), 1.0, 0.5)]
+    with pytest.raises(ValueError, match="sigma"):
+        es.es_gradient(pairs, SHAPES, rank=2, sigma=bad_sigma)
+
+
+@pytest.mark.parametrize("bad_rank", [0, -1])
+def test_es_gradient_rejects_invalid_rank_even_with_equal_fitness(bad_rank):
+    es = _es()
+    pairs = [(es.member_seed(1, 0, 0, 0), 0.5, 0.5)]
+    with pytest.raises(ValueError, match="rank"):
+        es.es_gradient(pairs, SHAPES, rank=bad_rank, sigma=0.1, shape_fitness=False)
+
+
+def _reference_es_gradient(es, pairs, shapes, rank, sigma, shape_fitness):
+    f = torch.tensor([[fp, fm] for _, fp, fm in pairs], dtype=torch.float32)
+    if shape_fitness:
+        f = es.centered_ranks(f)
+    g = torch.zeros(sum(math.prod(s) for s in shapes), dtype=torch.float32)
+    for (seed, _, _), (fp, fm) in zip(pairs, f.tolist()):
+        w = fp - fm
+        if w != 0.0:
+            g.add_(es.lowrank_perturbation(seed, shapes, rank), alpha=w)
+    return g.div_(2.0 * len(pairs) * sigma)
+
+
+@pytest.mark.parametrize("shape_fitness", [True, False])
+@pytest.mark.parametrize("num_pairs,rank", [(1, 1), (7, 3), (32, 4), (35, 4), (70, 2), (10, 16)])
+def test_es_gradient_chunked_gemm_matches_reference_mixed_dims(shape_fitness, num_pairs, rank):
+    es = _es()
+    # Mixed 0-D, 1-D, 2-D, 3-D, 4-D, and empty shapes.
+    mixed_shapes = [(), (7,), (32, 16), (32,), (4, 3, 5), (8, 3, 3, 3), (0,), (4, 0), (16, 12)]
+    pairs = []
+    for k in range(num_pairs):
+        sd = es.member_seed(99, 2, k % 3, k)
+        if k % 5 == 0:
+            # Zero-weight pair (equal fitness) mixed with active pairs.
+            pairs.append((sd, 0.25, 0.25))
+        else:
+            pairs.append((sd, math.sin(k + 1.0), math.cos(k + 0.5)))
+
+    got = es.es_gradient(pairs, mixed_shapes, rank=rank, sigma=0.05, shape_fitness=shape_fitness)
+    ref = _reference_es_gradient(es, pairs, mixed_shapes, rank, 0.05, shape_fitness)
+    assert got.shape == ref.shape == (_numel(mixed_shapes),)
+    max_diff = float((got - ref).abs().max().item())
+    assert max_diff < 1e-5, f"max_abs_diff={max_diff:.2e}"
+
+    # Bitwise deterministic across repeated invocations.
+    again = es.es_gradient(pairs, mixed_shapes, rank=rank, sigma=0.05, shape_fitness=shape_fitness)
+    assert torch.equal(got, again)
+
+
+def test_es_gradient_empty_shapes_and_empty_pairs():
+    es = _es()
+    with pytest.raises(ValueError, match="at least one pair"):
+        es.es_gradient([], SHAPES, rank=2, sigma=0.1)
+    pairs = [(es.member_seed(1, 0, 0, 0), 1.0, 0.5)]
+    g = es.es_gradient(pairs, [], rank=2, sigma=0.1)
+    assert g.shape == (0,)
 
 
 # ------------------------------------------------------------- wire

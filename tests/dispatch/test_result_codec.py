@@ -145,6 +145,8 @@ def _typed(body: bytes) -> bytes:
         _typed(b"d" + struct.pack(">I", 1) + b"l" + struct.pack(">I", 0) + b"N"),  # unhashable key
         _typed(b"a" + bytes([3]) + b"|O8" + bytes([1]) + struct.pack(">QQ", 1, 8) + b"\0" * 8),
         _typed(b"a" + bytes([3]) + b"<f4" + bytes([1]) + struct.pack(">QQ", 4, 8) + b"\0" * 8),
+        _typed(b"a" + bytes([3]) + b"|u1" + bytes([2]) + struct.pack(">QQQ", 0, 2**63, 0)),  # (0, 2**63) overflow
+        _typed(b"a" + bytes([3]) + b"|u1" + bytes([3]) + struct.pack(">QQQQ", 0, 2**62, 2**62, 0)),  # stride overflow
         _typed(b"l" + struct.pack(">I", 1) * 1 + b"l\x00\x00\x00\x01" * 100 + b"N"),  # too deep
         rc.TYPED_MAGIC + b"X" + b"s" + struct.pack(">I", 1) + b"E",  # truncated error
     ],

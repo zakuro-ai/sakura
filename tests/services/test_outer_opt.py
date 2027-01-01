@@ -214,3 +214,52 @@ def test_staleness_weighted_delta_scales_share_without_renormalising():
     acc = sum(oo.staleness_weighted_delta(x, s, 0) for x, s in zip(deltas, shares))
     ref = sum(s * x for x, s in zip(deltas, shares))
     assert torch.allclose(acc, ref, atol=1e-6)
+
+
+@pytest.mark.parametrize("bad_val", [float("nan"), float("inf"), float("-inf")])
+@pytest.mark.parametrize("kind", ["plain", "ef", "sgdm", "slowmo", "nesterov", "delayed_nesterov"])
+def test_non_finite_dbar_raises_without_poisoning_momentum_or_buf(bad_val, kind):
+    oo = _oo()
+    good = torch.tensor([1.0, -2.0, 0.5, 3.0])
+    m = torch.zeros_like(good) if oo.needs_momentum_buffer(kind) else None
+    buf = torch.zeros_like(good) if kind == "delayed_nesterov" else None
+
+    # Prime m / buf with a valid step first.
+    u_ok = oo.outer_step(good, m, kind, 0.7, 0.9, buf=buf, step=1, delay=2)
+    assert torch.isfinite(u_ok).all()
+    m_snap = m.clone() if m is not None else None
+    buf_snap = buf.clone() if buf is not None else None
+
+    bad = good.clone()
+    bad[1] = bad_val
+    with pytest.raises(FloatingPointError, match="non-finite"):
+        oo.outer_step(bad, m, kind, 0.7, 0.9, buf=buf, step=2, delay=2)
+
+    if m is not None:
+        assert torch.equal(m, m_snap), f"{kind} mutated momentum buffer on non-finite dbar"
+    if buf is not None:
+        assert torch.equal(buf, buf_snap), "delayed_nesterov mutated buf on non-finite dbar"
+
+    # Subsequent valid step succeeds with finite output and finite persistent state.
+    u_next = oo.outer_step(good, m, kind, 0.7, 0.9, buf=buf, step=2, delay=2)
+    assert torch.isfinite(u_next).all()
+    if m is not None:
+        assert torch.isfinite(m).all()
+    if buf is not None:
+        assert torch.isfinite(buf).all()
+
+
+@pytest.mark.parametrize("alpha", [float("nan"), float("inf"), float("-inf"), -0.5, True])
+def test_staleness_weight_rejects_non_finite_or_invalid_alpha(alpha):
+    oo = _oo()
+    with pytest.raises(ValueError, match="alpha"):
+        oo.staleness_weight(2, alpha)  # type: ignore[arg-type]
+
+
+def test_unknown_kind_raises_before_mutating_momentum_buffer():
+    oo = _oo()
+    g = torch.ones(4)
+    m = torch.full((4,), 2.0)
+    with pytest.raises(ValueError):
+        oo.outer_step(g, m, "unknown_opt", 1.0, 0.9)
+    assert torch.equal(m, torch.full((4,), 2.0))

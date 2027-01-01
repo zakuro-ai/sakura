@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import re
 import struct
+import sys
 import traceback
 from typing import Any
 
@@ -130,7 +131,7 @@ def _encode(v: Any, out: list[bytes], depth: int) -> None:
             raise UnsupportedTypeError(f"ndarray with {v.ndim} dims (max {_MAX_NDIM})")
         out.append(b"a" + bytes([len(ds)]) + ds + bytes([v.ndim]))
         out.append(b"".join(struct.pack(">Q", int(d)) for d in v.shape))
-        data = np.ascontiguousarray(v).tobytes()
+        data = v.tobytes(order="C")
         out.append(struct.pack(">Q", len(data)) + data)
     elif isinstance(v, np.generic) and t.__module__ == "numpy":
         ds = _dtype_str(v.dtype).encode("ascii")
@@ -262,12 +263,29 @@ def _decode(r: _Reader, depth: int) -> Any:
             raise ResultCodecError(f"ndarray with {ndim} dims (max {_MAX_NDIM})")
         shape = tuple(r.u64() for _ in range(ndim))
         data = r.take(r.u64())
-        count = 1
-        for dim in shape:
-            count *= dim
-        if count * dtype.itemsize != len(data):
+        itemsize = dtype.itemsize
+        if itemsize <= 0 or len(data) % itemsize != 0:
             raise ResultCodecError("ndarray data length does not match shape and dtype")
-        return np.frombuffer(data, dtype=dtype).reshape(shape).copy()
+        max_elems = len(data) // itemsize
+        max_dim = sys.maxsize // itemsize
+        count = 1
+        stride_bound = 1
+        for dim in shape:
+            if dim < 0 or dim > max_dim:
+                raise ResultCodecError(f"ndarray dimension {dim} exceeds platform limit")
+            if dim > 0:
+                if stride_bound > max_dim // dim:
+                    raise ResultCodecError("ndarray shape overflows platform stride limit")
+                stride_bound *= dim
+            count *= dim
+            if count > max_elems:
+                raise ResultCodecError("ndarray data length does not match shape and dtype")
+        if count != max_elems:
+            raise ResultCodecError("ndarray data length does not match shape and dtype")
+        try:
+            return np.frombuffer(data, dtype=dtype).reshape(shape).copy()
+        except (OverflowError, ValueError) as e:
+            raise ResultCodecError(f"invalid ndarray shape {shape}: {e}") from e
     if tag == b"n":
         dtype = _read_dtype(r)
         data = r.take(r.u32())
