@@ -39,19 +39,50 @@ class TestZeRO1SingleRank:
         # Optimizer should have stepped without error.
 
     def test_world_size_1_is_passthrough(self):
-        """world_size=1 → no sharding. ZeRO1 wraps but step is identical to opt.step()."""
+        """world_size=1 → no sharding. ZeRO1 claims the step and it is identical to opt.step()."""
         model = _Lin()
+        ref = _Lin()
+        ref.load_state_dict(model.state_dict())
         opt = torch.optim.Adam(model.parameters(), lr=1e-3)
+        ref_opt = torch.optim.Adam(ref.parameters(), lr=1e-3)
         s = ZeRO1()
         rt = SakuraRuntime()
         rt.install(s)
         rt.dispatch(OnTrainBegin(model=model, optimizer=opt, train_loader=None,
                                   val_loader=None, rank=0, world_size=1))
-        # Capture pre-step state.
-        for p in model.parameters():
+        for p in list(model.parameters()) + list(ref.parameters()):
             p.grad = torch.ones_like(p)
         before = [p.detach().clone() for p in model.parameters()]
+        # The event is bookkeeping only: the step is claimed through the runtime.
         rt.dispatch(OnOptimizerStep(optimizer=opt, rank=0, world_size=1))
+        assert all(torch.equal(b, p.detach()) for b, p in zip(before, model.parameters()))
+        assert rt.optimizer_step(opt) is True
+        ref_opt.step()
         after = [p.detach().clone() for p in model.parameters()]
-        # Params should have moved (Adam step took effect):
+        # Params moved (Adam step took effect), exactly as a plain opt.step() moves them:
         assert any(not torch.allclose(b, a) for b, a in zip(before, after))
+        assert all(torch.equal(a, r.detach()) for a, r in zip(after, ref.parameters()))
+
+    def test_on_train_begin_with_none_optimizer_does_not_crash(self):
+        model = _Lin()
+        s = ZeRO1()
+        rt = SakuraRuntime()
+        rt.install(s)
+        rt.dispatch(OnTrainBegin(model=model, optimizer=None, train_loader=None,
+                                  val_loader=None, rank=0, world_size=2))
+        assert s._sharded is None
+        assert rt.optimizer_step(torch.optim.SGD(model.parameters(), lr=0.1)) is False
+
+    def test_bucket_size_mb_wired_to_sharded_optimizer_and_validated(self):
+        with pytest.raises(ValueError, match="bucket_size_mb"):
+            ZeRO1(bucket_size_mb=0)
+        with pytest.raises(ValueError, match="bucket_size_mb"):
+            ZeRO1(bucket_size_mb=False)
+
+        model = _Lin()
+        opt = torch.optim.SGD(model.parameters(), lr=0.1)
+        s = ZeRO1(bucket_size_mb=4)
+        s.on_train_begin(OnTrainBegin(model=model, optimizer=opt, train_loader=None,
+                                      val_loader=None, rank=0, world_size=2))
+        assert s._sharded is not None
+        assert s._sharded._bucket_bytes == 4 * 1024 * 1024

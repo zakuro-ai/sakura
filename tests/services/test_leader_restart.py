@@ -143,6 +143,7 @@ class _LeaderProc:
         env = dict(os.environ)
         env["PYTHONPATH"] = ROOT + os.pathsep + env.get("PYTHONPATH", "")
         env["CUDA_VISIBLE_DEVICES"] = ""
+        self._log_path = log_path
         self._log = open(log_path, "ab")
         self.proc = subprocess.Popen(
             [
@@ -181,15 +182,28 @@ class _LeaderProc:
     def wait(self, timeout):
         try:
             rc = self.proc.wait(timeout)
+        except subprocess.TimeoutExpired:
+            rc = None
         finally:
             self.kill()
         self._reader.join(5)
+        if rc is None:
+            # say how far it got: never ready (imports, bind), or stuck mid-run
+            with open(self._log_path, errors="replace") as f:
+                log = f.read()[-4000:]
+            raise AssertionError(
+                f"leader did not exit within {timeout}s (ready={self.ready}, rounds "
+                f"{[r['round'] for r in self.rounds]}); log:\n{log}"
+            )
         return rc
 
     def kill(self):
         if self.proc.poll() is None:
             self.proc.kill()
-            self.proc.wait(10)
+            try:
+                self.proc.wait(10)
+            except subprocess.TimeoutExpired:
+                pass  # SIGKILLed; do not mask the caller's failure with this one
         self._log.close()
 
 

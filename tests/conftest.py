@@ -26,9 +26,14 @@ def pytest_collection_modifyitems(config, items):
     tier = config.getoption("--tier") or int(os.environ.get("SAKURA_TEST_TIER") or 3)
     if tier >= 3:
         return
+    # SAKURA_TEST_KEEP (scripts/ci_affected.py): test paths a change touches; their tier-2
+    # tests run on top of the tier asked for. Tier 3 stays on the release gate and nightly.
+    extra = tuple(os.environ.get("SAKURA_TEST_KEEP", "").split())
     keep, drop = [], []
     for item in items:
-        (keep if tier_of(item.nodeid) <= tier else drop).append(item)
+        t = tier_of(item.nodeid)
+        ok = t <= tier or (t == 2 and extra and item.nodeid.split("::", 1)[0].startswith(extra))
+        (keep if ok else drop).append(item)
     if drop:
         config.hook.pytest_deselected(items=drop)
         items[:] = keep
@@ -39,3 +44,9 @@ def _no_licence_fetch(monkeypatch):
     """No test reaches Hugging Face for a base model's licence (sakura.atelier.licence);
     tests of the fetch itself inject their own `fetch`."""
     monkeypatch.setenv("SAKURA_ATELIER_LICENCE_FETCH", "0")
+
+
+@pytest.fixture(autouse=True)
+def _allow_toy_models(monkeypatch):
+    """Unit tests exercise tiny/synthetic offline stubs; guard tests unset this to verify refusal."""
+    monkeypatch.setenv("SAKURA_ATELIER_ALLOW_TOY", "1")

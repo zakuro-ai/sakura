@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import socket
 import struct
 import threading
@@ -20,7 +21,9 @@ MAGIC = 0x5A4B  # "ZK"
 PROTO_VER = 2
 HDR = struct.Struct("<HBBIQ")  # magic, ver, ftype, round, payload_len
 CHUNK_HDR = struct.Struct("<Q")  # offset within the logical payload
+CHUNK_FRAME_HDR = struct.Struct("<HBBIQQ")  # HDR + CHUNK_HDR (24 bytes)
 CHUNK_BYTES = 1 << 20  # 1 MiB data chunks
+MAX_BLOB_BYTES = 1 << 31  # 2 GiB safety ceiling on frame/blob payloads
 
 (
     FT_HELLO,
@@ -53,9 +56,10 @@ class WireDead(Exception):
     """Socket-level failure. The connection must be closed and re-established."""
 
 
-def _recv_exact(sock: socket.socket, n: int, deadline: Optional[float] = None) -> bytes:
-    buf = bytearray(n)
-    view = memoryview(buf)
+def _recv_into(
+    sock: socket.socket, view: memoryview, deadline: Optional[float] = None
+) -> None:
+    n = len(view)
     got = 0
     last_progress = time.monotonic()
     while got < n:
@@ -65,7 +69,11 @@ def _recv_exact(sock: socket.socket, n: int, deadline: Optional[float] = None) -
         if now - last_progress > STALL_LIMIT:
             raise WireDead(f"recv stall ({got}/{n} bytes)")
         try:
-            k = sock.recv_into(view[got:], min(n - got, 1 << 20))
+            if got == 0:
+                k = sock.recv_into(view, min(n, CHUNK_BYTES))
+            else:
+                with view[got:] as rem:
+                    k = sock.recv_into(rem, min(n - got, CHUNK_BYTES))
         except socket.timeout:
             continue  # poll slice; loop re-checks deadline/stall
         except OSError as e:
@@ -74,29 +82,118 @@ def _recv_exact(sock: socket.socket, n: int, deadline: Optional[float] = None) -
             raise WireDead(f"peer closed ({got}/{n} bytes)")
         got += k
         last_progress = time.monotonic()
+
+
+def _recv_exact(sock: socket.socket, n: int, deadline: Optional[float] = None) -> bytes:
+    if n == 0:
+        return b""
+    buf = bytearray(n)
+    with memoryview(buf) as view:
+        _recv_into(sock, view, deadline)
     return bytes(buf)
 
 
 def _send_all(sock: socket.socket, data: bytes | bytearray | memoryview) -> None:
-    view = memoryview(data)
-    sent = 0
-    last_progress = time.monotonic()
-    while sent < len(view):
-        if time.monotonic() - last_progress > STALL_LIMIT:
-            raise WireDead(f"send stall ({sent}/{len(view)} bytes)")
+    with memoryview(data) as raw:
+        view = raw if (raw.ndim == 1 and raw.format == "B") else raw.cast("B")
         try:
-            k = sock.send(view[sent : sent + (1 << 20)])
-        except socket.timeout:
-            continue  # poll slice; loop re-checks the stall budget
-        except OSError as e:
-            raise WireDead(f"send error: {e}") from e
-        if k:
-            sent += k
+            n = len(view)
+            sent = 0
             last_progress = time.monotonic()
+            while sent < n:
+                if time.monotonic() - last_progress > STALL_LIMIT:
+                    raise WireDead(f"send stall ({sent}/{n} bytes)")
+                try:
+                    if sent == 0 and n <= CHUNK_BYTES:
+                        k = sock.send(view)
+                    else:
+                        with view[sent : sent + CHUNK_BYTES] as chunk:
+                            k = sock.send(chunk)
+                except socket.timeout:
+                    continue  # poll slice; loop re-checks the stall budget
+                except OSError as e:
+                    raise WireDead(f"send error: {e}") from e
+                if k:
+                    sent += k
+                    last_progress = time.monotonic()
+        finally:
+            if view is not raw:
+                view.release()
 
 
-def send_frame(sock: socket.socket, ftype: int, rnd: int, payload: bytes = b"") -> None:
-    _send_all(sock, HDR.pack(MAGIC, PROTO_VER, ftype, rnd, len(payload)) + payload)
+def _send_all_parts(
+    sock: socket.socket,
+    hdr: bytes | bytearray | memoryview,
+    data: bytes | bytearray | memoryview,
+) -> None:
+    """Send header + payload without concatenating them into a temporary buffer."""
+    with memoryview(data) as raw_data:
+        data_view = (
+            raw_data
+            if (raw_data.ndim == 1 and raw_data.format == "B")
+            else raw_data.cast("B")
+        )
+        try:
+            d_len = len(data_view)
+            if d_len == 0:
+                _send_all(sock, hdr)
+                return
+            if not hasattr(sock, "sendmsg"):
+                _send_all(sock, hdr)
+                _send_all(sock, data_view)
+                return
+            with memoryview(hdr) as hdr_view:
+                h_len = len(hdr_view)
+                h_sent = 0
+                d_sent = 0
+                last_progress = time.monotonic()
+                while h_sent < h_len:
+                    if time.monotonic() - last_progress > STALL_LIMIT:
+                        raise WireDead(f"send stall ({h_sent}/{h_len + d_len} bytes)")
+                    try:
+                        if h_sent == 0 and d_sent == 0 and d_len <= CHUNK_BYTES:
+                            k = sock.sendmsg([hdr_view, data_view])
+                        else:
+                            with (
+                                hdr_view[h_sent:] as h_part,
+                                data_view[d_sent : d_sent + CHUNK_BYTES] as d_part,
+                            ):
+                                k = sock.sendmsg([h_part, d_part])
+                    except socket.timeout:
+                        continue  # poll slice; loop re-checks the stall budget
+                    except NotImplementedError:
+                        with hdr_view[h_sent:] as h_rem_view:
+                            _send_all(sock, h_rem_view)
+                        with data_view[d_sent:] as d_rem_view:
+                            _send_all(sock, d_rem_view)
+                        return
+                    except OSError as e:
+                        raise WireDead(f"send error: {e}") from e
+                    if k:
+                        last_progress = time.monotonic()
+                        h_rem = h_len - h_sent
+                        if k <= h_rem:
+                            h_sent += k
+                        else:
+                            h_sent = h_len
+                            d_sent += k - h_rem
+                if d_sent < d_len:
+                    with data_view[d_sent:] as d_rem_view:
+                        _send_all(sock, d_rem_view)
+        finally:
+            if data_view is not raw_data:
+                data_view.release()
+
+
+def send_frame(
+    sock: socket.socket,
+    ftype: int,
+    rnd: int,
+    payload: bytes | bytearray | memoryview = b"",
+) -> None:
+    plen = payload.nbytes if isinstance(payload, memoryview) else len(payload)
+    hdr = HDR.pack(MAGIC, PROTO_VER, ftype, rnd, plen)
+    _send_all_parts(sock, hdr, payload)
 
 
 def recv_frame(
@@ -106,22 +203,102 @@ def recv_frame(
     magic, ver, ftype, rnd, plen = HDR.unpack(hdr)
     if magic != MAGIC or ver != PROTO_VER:
         raise WireDead(f"bad frame header magic={magic:#x} ver={ver}")
-    if plen > (1 << 31):
+    if plen > MAX_BLOB_BYTES:
         raise WireDead(f"absurd payload length {plen}")
     payload = _recv_exact(sock, plen, deadline) if plen else b""
     return ftype, rnd, payload
+
+
+def _send_blob_at(
+    sock: socket.socket,
+    ftype_chunk: int,
+    rnd: int,
+    blob: bytes | bytearray | memoryview,
+    base: int = 0,
+) -> None:
+    """Stream `blob` as offset-tagged chunks starting at logical offset `base`."""
+    hdr_buf = bytearray(CHUNK_FRAME_HDR.size)
+    with memoryview(blob) as raw, memoryview(hdr_buf) as hdr_view:
+        view = raw if (raw.ndim == 1 and raw.format == "B") else raw.cast("B")
+        try:
+            n = len(view)
+            off = 0
+            while off < n:
+                end = min(off + CHUNK_BYTES, n)
+                dlen = end - off
+                CHUNK_FRAME_HDR.pack_into(
+                    hdr_buf,
+                    0,
+                    MAGIC,
+                    PROTO_VER,
+                    ftype_chunk,
+                    rnd,
+                    CHUNK_HDR.size + dlen,
+                    base + off,
+                )
+                with view[off:end] as part:
+                    _send_all_parts(sock, hdr_view, part)
+                off = end
+        finally:
+            if view is not raw:
+                view.release()
 
 
 def send_blob(
     sock: socket.socket, ftype_chunk: int, rnd: int, blob: bytes | bytearray | memoryview
 ) -> None:
     """Stream a large logical payload as offset-tagged chunks on one socket."""
-    view = memoryview(blob)
-    off = 0
-    while off < len(view):
-        part = view[off : off + CHUNK_BYTES]
-        send_frame(sock, ftype_chunk, rnd, CHUNK_HDR.pack(off) + part.tobytes())
-        off += len(part)
+    _send_blob_at(sock, ftype_chunk, rnd, blob, 0)
+
+
+def _record_chunk_range(
+    off: int,
+    end: int,
+    span_lo: int,
+    span_hi: int,
+    intervals: Optional[List[Tuple[int, int]]],
+) -> Tuple[int, int, Optional[List[Tuple[int, int]]]]:
+    """Record non-overlapping half-open byte range [off, end); raise on overlap."""
+    if intervals is None:
+        if span_lo < 0:
+            return off, end, None
+        if off == span_hi:
+            return span_lo, end, None
+        if end == span_lo:
+            return off, span_hi, None
+        if off < span_hi and end > span_lo:
+            raise WireDead(
+                f"overlapping chunk range [{off}, {end}) vs [{span_lo}, {span_hi})"
+            )
+        if end < span_lo:
+            return span_lo, span_hi, [(off, end), (span_lo, span_hi)]
+        return span_lo, span_hi, [(span_lo, span_hi), (off, end)]
+
+    idx = bisect.bisect_left(intervals, (off, end))
+    if idx > 0 and intervals[idx - 1][1] > off:
+        prev_lo, prev_hi = intervals[idx - 1]
+        raise WireDead(
+            f"overlapping chunk range [{off}, {end}) vs [{prev_lo}, {prev_hi})"
+        )
+    if idx < len(intervals) and end > intervals[idx][0]:
+        next_lo, next_hi = intervals[idx]
+        raise WireDead(
+            f"overlapping chunk range [{off}, {end}) vs [{next_lo}, {next_hi})"
+        )
+    merge_left = idx > 0 and intervals[idx - 1][1] == off
+    merge_right = idx < len(intervals) and intervals[idx][0] == end
+    if merge_left and merge_right:
+        intervals[idx - 1] = (intervals[idx - 1][0], intervals[idx][1])
+        del intervals[idx]
+    elif merge_left:
+        intervals[idx - 1] = (intervals[idx - 1][0], end)
+    elif merge_right:
+        intervals[idx] = (off, intervals[idx][1])
+    else:
+        intervals.insert(idx, (off, end))
+    if len(intervals) == 1:
+        return intervals[0][0], intervals[0][1], None
+    return span_lo, span_hi, intervals
 
 
 def recv_blob(
@@ -131,25 +308,72 @@ def recv_blob(
     within the logical payload; `out` is the full payload buffer (chunks from
     different stripes land in disjoint ranges, so concurrent writers are safe).
 
-    Wire offsets are bounds-checked: a bytearray slice-assign past the end
-    silently APPENDS in python, so a desynced/garbage offset must raise."""
+    Wire offsets and lengths are bounds-checked before reading payload bytes
+    directly into `out`: a bytearray slice-assign past the end would silently
+    append in Python, and short, empty, or overlapping chunks would crash or
+    stall forever, so any framing violation raises WireDead immediately."""
+    out_len = len(out)
+    if total < 0 or out_len > MAX_BLOB_BYTES or total > out_len:
+        raise WireDead(f"invalid blob size total={total} out={out_len}")
+    if total == 0:
+        return
+
+    hdr_buf = bytearray(HDR.size)
+    chunk_hdr_buf = bytearray(CHUNK_HDR.size)
     got = 0
-    while got < total:
-        ftype, frnd, payload = recv_frame(sock, time.monotonic() + DATA_IO_TIMEOUT)
-        if ftype == FT_HEARTBEAT:
-            continue
-        if ftype != ftype_chunk or frnd != rnd:
-            raise WireDead(
-                f"unexpected frame ftype={ftype} rnd={frnd} (want {ftype_chunk}/{rnd})"
+    span_lo = -1
+    span_hi = -1
+    intervals: Optional[List[Tuple[int, int]]] = None
+
+    with (
+        memoryview(out) as out_view,
+        memoryview(hdr_buf) as hdr_view,
+        memoryview(chunk_hdr_buf) as chunk_hdr_view,
+    ):
+        while got < total:
+            deadline = time.monotonic() + DATA_IO_TIMEOUT
+            _recv_into(sock, hdr_view, deadline)
+            magic, ver, ftype, frnd, plen = HDR.unpack(hdr_buf)
+            if magic != MAGIC or ver != PROTO_VER:
+                raise WireDead(f"bad frame header magic={magic:#x} ver={ver}")
+            if plen > MAX_BLOB_BYTES:
+                raise WireDead(f"absurd payload length {plen}")
+            if ftype == FT_HEARTBEAT:
+                if plen > CHUNK_BYTES:
+                    raise WireDead(f"absurd heartbeat payload length {plen}")
+                if plen:
+                    _recv_exact(sock, plen, deadline)
+                continue
+            if ftype != ftype_chunk or frnd != rnd:
+                raise WireDead(
+                    f"unexpected frame ftype={ftype} rnd={frnd} "
+                    f"(want {ftype_chunk}/{rnd})"
+                )
+            if plen < CHUNK_HDR.size:
+                raise WireDead(
+                    f"short chunk payload {plen} < {CHUNK_HDR.size}"
+                )
+            dlen = plen - CHUNK_HDR.size
+            if dlen == 0:
+                raise WireDead("empty chunk payload (dlen=0)")
+            if dlen > total - got:
+                raise WireDead(
+                    f"chunk length {dlen} exceeds remaining {total - got} "
+                    f"(total={total})"
+                )
+            _recv_into(sock, chunk_hdr_view, deadline)
+            (off,) = CHUNK_HDR.unpack(chunk_hdr_buf)
+            end = off + dlen
+            if end > out_len:
+                raise WireDead(
+                    f"chunk offset {off}+{dlen} exceeds payload {out_len}"
+                )
+            span_lo, span_hi, intervals = _record_chunk_range(
+                off, end, span_lo, span_hi, intervals
             )
-        (off,) = CHUNK_HDR.unpack(payload[: CHUNK_HDR.size])
-        data = payload[CHUNK_HDR.size :]
-        if off + len(data) > len(out):
-            raise WireDead(f"chunk offset {off}+{len(data)} exceeds payload {len(out)}")
-        out[off : off + len(data)] = data
-        got += len(data)
-    if got != total:
-        raise WireDead(f"blob over-receive: {got} != {total}")
+            with out_view[off:end] as target:
+                _recv_into(sock, target, deadline)
+            got += dlen
 
 
 def recv_ctl(
@@ -189,7 +413,7 @@ class ExThread(threading.Thread):
 def join_all(threads: List[ExThread], timeout: float, what: str) -> None:
     deadline = time.monotonic() + timeout
     for t in threads:
-        t.join(max(0.1, deadline - time.monotonic()))
+        t.join(max(0.0, deadline - time.monotonic()))
     alive = [t for t in threads if t.is_alive()]
     failed = [t for t in threads if t.exc is not None]
     if alive or failed:
@@ -271,11 +495,4 @@ class _WorkerConn:
             sock = self.data.get(stripe)
             if sock is None:
                 raise WireDead(f"{self.worker_id}: data[{stripe}] gone")
-            view = memoryview(part)
-            off = 0
-            while off < len(view):
-                chunk = view[off : off + CHUNK_BYTES]
-                send_frame(
-                    sock, ftype_chunk, rnd, CHUNK_HDR.pack(base + off) + chunk.tobytes()
-                )
-                off += len(chunk)
+            _send_blob_at(sock, ftype_chunk, rnd, part, base)

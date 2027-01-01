@@ -45,6 +45,7 @@ the FedAsync / HALoS-style polynomial default) before the outer step.
 """
 from __future__ import annotations
 
+import math
 from typing import Optional
 
 import torch
@@ -83,6 +84,12 @@ def outer_step(
     ``delayed_nesterov`` additionally needs ``buf`` (pseudo-gradient buffer,
     mutated in place), ``step`` (1-based count of global updates applied to
     this slice, including this one) and ``delay`` (N >= 1)."""
+    if kind not in OUTER_KINDS:
+        raise ValueError(kind)
+    if not (math.isfinite(lr) and math.isfinite(momentum)):
+        raise ValueError(f"outer optimizer lr and momentum must be finite (got lr={lr}, momentum={momentum})")
+    if not torch.isfinite(dbar).all():
+        raise FloatingPointError("non-finite pseudo-gradient entering outer optimizer")
     if kind in ("plain", "ef"):
         return dbar if lr == 1.0 else dbar * lr
     if m is None:
@@ -112,8 +119,8 @@ def staleness_weight(tau: int, alpha: float = 0.5) -> float:
     gives 1.0 (no discount); fresh uploads (tau=0) always weigh 1.0."""
     if tau < 0:
         raise ValueError(f"staleness must be >= 0, got {tau}")
-    if alpha < 0:
-        raise ValueError(f"staleness alpha must be >= 0, got {alpha}")
+    if isinstance(alpha, bool) or not (math.isfinite(alpha) and alpha >= 0):
+        raise ValueError(f"staleness alpha must be finite and >= 0, got {alpha}")
     return float((1.0 + tau) ** -alpha)
 
 

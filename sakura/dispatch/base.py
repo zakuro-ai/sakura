@@ -23,6 +23,13 @@ class Result:
     elapsed_us: int = 0
 
 
+class WorkerLostError(RuntimeError):
+    """The worker running a call died (or stopped answering) before it returned: the call's result is lost.
+
+    The call may or may not have run to completion in the worker, so a caller that resubmits it must be fine
+    with it running twice (an eval is; a write to a shared path may not be)."""
+
+
 class Future(abc.ABC):
     """Promise of a Result. Backed by a sakura_wire.Future or in-process oneshot."""
 
@@ -60,4 +67,4 @@ class Dispatcher(abc.ABC):
         return {}
 
 
-__all__ = ["Dispatcher", "Future", "Result"]
+__all__ = ["Dispatcher", "Future", "Result", "WorkerLostError"]

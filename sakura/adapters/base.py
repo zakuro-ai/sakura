@@ -5,7 +5,8 @@ Adapter and the framework's callback type (where one exists).
 """
 from __future__ import annotations
 
-from sakura.events import Event
+from sakura.commands import Command
+from sakura.events import Event, OnTrainStepEnd
 from sakura.runtime import SakuraRuntime
 
 
@@ -22,6 +23,11 @@ class Adapter:
     def emit(self, event: Event) -> None:
         """Dispatch an event to the runtime (and thus to all installed services)."""
         self._runtime.dispatch(event)
+
+    def end_step(self, event: OnTrainStepEnd) -> list[Command]:
+        """The step boundary: dispatch ``event`` and return the commands to apply now (see
+        :meth:`SakuraRuntime.end_step`). Each carries ``applied_at_step``."""
+        return self._runtime.end_step(event)
 
 
 __all__ = ["Adapter"]

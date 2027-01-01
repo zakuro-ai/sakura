@@ -39,7 +39,7 @@ from typing import Any, Callable, Optional
 import cloudpickle  # type: ignore[import-untyped]
 import torch.multiprocessing as tmp
 
-from sakura.dispatch.base import Dispatcher, Future, Result
+from sakura.dispatch.base import Dispatcher, Future, Result, WorkerLostError
 
 _STATE: dict[str, Any] = {}
 
@@ -171,25 +171,42 @@ def _worker_main(req_q: Any, res_q: Any, nice: int, torch_threads: Optional[int]
 
 class _ProcessFuture(Future):
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self._event = threading.Event()
         self._ok = True
+        self._lost = False
         self._payload: Any = None
+        self._result: Optional[Result] = None
         self._cancelled = False
 
-    def _set(self, ok: bool, payload: Any) -> None:
-        if not self._event.is_set():
-            self._ok, self._payload = ok, payload
+    def _set(self, ok: bool, payload: Any, *, lost: bool = False) -> None:
+        with self._lock:
+            if self._event.is_set():
+                return
+            self._ok, self._payload, self._lost = ok, payload, lost
             self._event.set()
 
     def result(self, timeout: Optional[float] = None) -> Result:
         if not self._event.wait(timeout):
             raise TimeoutError("ProcessDispatcher future not ready")
-        if self._cancelled:
-            raise RuntimeError("future was cancelled")
-        if self._ok:
-            (skeleton, flat), elapsed_us = self._payload
-            return Result(value=_unpack(skeleton, flat), elapsed_us=elapsed_us)
-        blob, tb = self._payload
+        with self._lock:
+            if self._cancelled:
+                raise RuntimeError("future was cancelled")
+            if self._ok:
+                if self._result is None:
+                    (skeleton, flat), elapsed_us = self._payload
+                    # Release the shared-memory buffer as soon as tensors are unpacked.
+                    self._payload = None
+                    try:
+                        value = _unpack(skeleton, flat)
+                    finally:
+                        del flat
+                    self._result = Result(value=value, elapsed_us=elapsed_us)
+                return self._result
+            blob, tb = self._payload
+            lost = self._lost
+        if lost:
+            raise WorkerLostError(f"ProcessDispatcher: {tb}")
         if blob is not None:
             try:
                 # Local child-process pipe, not the wire (module docstring, SAK-0016).
@@ -204,11 +221,13 @@ class _ProcessFuture(Future):
         return self._event.is_set()
 
     def cancel(self) -> bool:
-        if self._event.is_set():
-            return False
-        self._cancelled = True
-        self._event.set()
-        return True
+        with self._lock:
+            if self._event.is_set():
+                return False
+            self._cancelled = True
+            self._payload = None
+            self._event.set()
+            return True
 
 
 class ProcessDispatcher(Dispatcher):
@@ -216,12 +235,22 @@ class ProcessDispatcher(Dispatcher):
 
     Args:
         initializer, initargs: run once in the worker before the first task; its return
-            value is available through :func:`worker_state` (``["init"]``).
+            value is available through :func:`worker_state` (``["init"]``). A respawned
+            worker runs it again.
         nice: ``os.nice`` increment applied in the worker so background work yields to
             the training process (POSIX).
         torch_threads: ``torch.set_num_threads`` in the worker (default: torch's choice).
         startup_timeout_s: how long to wait for the worker (spawn + imports + initializer)
             before the first ``result()`` raises. Submissions made earlier are queued.
+        max_restarts: how many times a worker that died after it was ready is respawned
+            (``None``: always). The calls it was running or had queued fail with
+            :class:`~sakura.dispatch.base.WorkerLostError`; calls submitted after the death
+            was noticed go to the new worker. Once the restarts are spent, every call fails
+            with ``WorkerLostError``. A worker that dies before it is ready the first time,
+            or whose initializer raises, is not respawned (``wait_ready`` raises).
+        restart_backoff_s, max_backoff_s: the wait before a respawn doubles with every
+            death since the last call that succeeded, from ``restart_backoff_s`` up to
+            ``max_backoff_s``, so a worker that dies on every call does not spin.
     """
 
     def __init__(
@@ -233,22 +262,27 @@ class ProcessDispatcher(Dispatcher):
         nice: int = 0,
         torch_threads: Optional[int] = None,
         startup_timeout_s: float = 120.0,
+        max_restarts: Optional[int] = 5,
+        restart_backoff_s: float = 0.5,
+        max_backoff_s: float = 30.0,
     ) -> None:
-        ctx = tmp.get_context("spawn")
-        self._req = ctx.Queue()
-        self._res = ctx.Queue()
-        self._proc = ctx.Process(
-            target=_worker_main,
-            args=(self._req, self._res, nice, torch_threads),
-            daemon=True,
-            name="sakura-process-worker",
+        if max_restarts is not None and max_restarts < 0:
+            raise ValueError("max_restarts must be >= 0 or None")
+        self._ctx = tmp.get_context("spawn")
+        self._nice, self._torch_threads = nice, torch_threads
+        self._init_blob = (
+            cloudpickle.dumps((initializer, initargs, initkwargs or {})) if initializer is not None else None
         )
-        self._proc.start()
-        self._req.put(
-            cloudpickle.dumps((initializer, initargs, initkwargs or {}))
-            if initializer is not None
-            else None
-        )
+        self._max_restarts = max_restarts
+        self._backoff_s = max(0.0, float(restart_backoff_s))
+        self._max_backoff_s = max(self._backoff_s, float(max_backoff_s))
+        self._restarts = 0
+        self._deaths_in_a_row = 0
+        self._ever_ready = False
+        self._gave_up: Optional[str] = None
+        self._backlog: Optional[list[Any]] = None  # messages held while the worker is respawned
+        self._closing = threading.Event()
+        self._start_worker()
         self._ids = itertools.count()
         self._pending: dict[int, _ProcessFuture] = {}
         self._lock = threading.Lock()
@@ -260,6 +294,18 @@ class ProcessDispatcher(Dispatcher):
         self._collector = threading.Thread(target=self._collect, name="sakura-process-collector", daemon=True)
         self._collector.start()
 
+    def _start_worker(self) -> None:
+        self._req = self._ctx.Queue()
+        self._res = self._ctx.Queue()
+        self._proc = self._ctx.Process(
+            target=_worker_main,
+            args=(self._req, self._res, self._nice, self._torch_threads),
+            daemon=True,
+            name="sakura-process-worker",
+        )
+        self._proc.start()
+        self._req.put(self._init_blob)
+
     # ------------------------------------------------------------------ public
 
     def submit(
@@ -269,14 +315,31 @@ class ProcessDispatcher(Dispatcher):
         timeout_ms: Optional[int] = None,
         **kwargs: Any,
     ) -> Future:
-        fut = _ProcessFuture()
         with self._lock:
             if self._closed:
                 raise RuntimeError("ProcessDispatcher is shutdown; cannot submit")
+            if self._gave_up is not None:
+                fut = _ProcessFuture()
+                fut._set(False, (None, self._gave_up), lost=True)
+                return fut
+        fut = _ProcessFuture()
+        skeleton, flat = _pack((args, kwargs))
+        blob = cloudpickle.dumps(callable)
+        with self._lock:
+            if self._closed:
+                del flat
+                raise RuntimeError("ProcessDispatcher is shutdown; cannot submit")
+            if self._gave_up is not None:
+                del flat
+                fut._set(False, (None, self._gave_up), lost=True)
+                return fut
             rid = next(self._ids)
             self._pending[rid] = fut
-        skeleton, flat = _pack((args, kwargs))
-        self._req.put((rid, cloudpickle.dumps(callable), skeleton, flat))
+            msg = (rid, blob, skeleton, flat)
+            if self._backlog is not None:
+                self._backlog.append(msg)  # the worker is being respawned: sent to the new one
+            else:
+                self._req.put(msg)
         return fut
 
     def wait_ready(self, timeout: Optional[float] = None) -> None:
@@ -292,58 +355,124 @@ class ProcessDispatcher(Dispatcher):
             if self._closed:
                 return
             self._closed = True
+            self._backlog = None
+            proc, req, res = self._proc, self._req, self._res
+        self._closing.set()
         try:
-            self._req.put(None)
-            self._proc.join(timeout_s)
+            try:
+                req.put(None)
+            except (OSError, ValueError):  # queue or pipe already closed
+                pass
+            proc.join(timeout_s)
         finally:
-            if self._proc.is_alive():
-                self._proc.terminate()
-                self._proc.join(5.0)
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(5.0)
+            if proc.is_alive():
+                proc.kill()
+                proc.join(5.0)
             self._fail_pending("dispatcher shut down")
             self._collector.join(2.0)
+            for q in (req, res):
+                try:
+                    q.cancel_join_thread()
+                    q.close()
+                except (OSError, ValueError):  # queue already closed during respawn
+                    pass
 
     def stats(self) -> dict[str, Any]:
-        return {"kind": "process", "pid": self._proc.pid, "alive": self._proc.is_alive(),
-                "completed": self._n_done}
+        proc = self._proc
+        return {"kind": "process", "pid": proc.pid, "alive": proc.is_alive(),
+                "completed": self._n_done, "restarts": self._restarts, "gave_up": self._gave_up is not None}
 
     # ---------------------------------------------------------------- internal
 
     def _collect(self) -> None:
+        while True:
+            why = self._collect_from(self._proc, self._res)
+            if why is None:
+                return
+            self._fail_pending(why, lost=True)
+            if not self._respawn():
+                with self._lock:
+                    self._backlog = None
+                    if self._gave_up is None:
+                        self._gave_up = why
+                self._fail_pending(self._gave_up or why, lost=True)
+                self._ready.set()
+                return
+
+    def _collect_from(self, proc: Any, res: Any) -> Optional[str]:
+        """Route one worker's results until it dies (returns why) or the dispatcher closes (returns None)."""
         import queue
 
         while True:
             try:
-                rid, ok, payload = self._res.get(timeout=0.25)
+                rid, ok, payload = res.get(timeout=0.25)
             except queue.Empty:
-                if not self._proc.is_alive():
-                    if not self._ready.is_set():
+                if not proc.is_alive():
+                    with self._lock:
+                        self._backlog = []  # later submits wait for the respawned worker
+                    if not self._ever_ready and self._init_error is None:
                         self._init_error = (None, "worker process died before it was ready")
-                    self._fail_pending("worker process died")
-                    self._ready.set()
-                    return
+                    return f"worker process {proc.pid} died (exit code {proc.exitcode})"
                 if self._closed and not self._pending:
-                    return
+                    return None
                 continue
-            except (EOFError, OSError):
+            except (EOFError, OSError, ValueError):
                 self._fail_pending("result channel closed")
-                return
+                return None
             if rid == -1:
                 if not ok:
                     self._init_error = payload
                     self._fail_pending("worker initializer failed")
+                self._ever_ready = True
                 self._ready.set()
                 continue
             with self._lock:
                 fut = self._pending.pop(rid, None)
             self._n_done += 1
+            if ok:
+                self._deaths_in_a_row = 0
             if fut is not None:
                 fut._set(ok, payload)
 
-    def _fail_pending(self, why: str) -> None:
+    def _respawn(self) -> bool:
+        """Start a new worker after a backoff; False when the dispatcher closed or must not respawn."""
+        if self._closed or self._init_error is not None:
+            return False
+        if self._max_restarts is not None and self._restarts >= self._max_restarts:
+            self._gave_up = f"worker died {self._restarts + 1} times; not respawned (max_restarts={self._max_restarts})"
+            self._proc.join(timeout=1.0)
+            return False
+        delay = min(self._max_backoff_s, self._backoff_s * (2 ** min(self._deaths_in_a_row, 30)))
+        self._deaths_in_a_row += 1
+        if self._closing.wait(delay):
+            return False
+        old_proc, old_req, old_res = self._proc, self._req, self._res
+        with self._lock:
+            if self._closed:
+                return False
+            self._start_worker()
+            self._restarts += 1
+            backlog, self._backlog = self._backlog or [], None
+            for msg in backlog:
+                self._req.put(msg)
+        old_proc.join(timeout=5.0)
+        for q in (old_req, old_res):  # nobody reads them any more: never wait on their feeder threads
+            q.cancel_join_thread()
+            q.close()
+        return True
+
+    def _fail_pending(self, why: str, *, lost: bool = False) -> None:
         with self._lock:
             pending, self._pending = self._pending, {}
+            if self._backlog:  # messages for the next worker keep their futures
+                held = {m[0] for m in self._backlog}
+                self._pending = {rid: f for rid, f in pending.items() if rid in held}
+                pending = {rid: f for rid, f in pending.items() if rid not in held}
         for fut in pending.values():
-            fut._set(False, (None, why))
+            fut._set(False, (None, why), lost=lost)
 
 
 __all__ = ["ProcessDispatcher", "worker_state"]

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import threading
-import time
 
 import pytest
 
@@ -63,14 +62,23 @@ class TestAsyncEval:
 
     def test_thread_dispatcher_overlaps_eval_with_caller_work(self):
         """AsyncEval+ThreadDispatcher: while eval runs on a background thread,
-        the caller can do work in parallel. Wallclock < (train_work + eval_work).
+        the caller can do work in parallel, and train end drains the eval.
+
+        Checked by ordering, not by wall clock (a 100 ms sleep against a 130 ms
+        threshold failed on loaded CI hosts): the eval cannot finish before the
+        caller's work is done, because it waits for it. An OnEpochEnd that ran
+        the eval inline would hold the caller, so the eval would wait in vain
+        and the caller would get back an eval that had already finished.
         """
         eval_started = threading.Event()
+        caller_worked = threading.Event()
         eval_done = threading.Event()
+        overlapped = []
 
         def slow_eval(epoch: int, payload):
             eval_started.set()
-            time.sleep(0.15)  # 150ms "eval"
+            # Still evaluating while the caller trains: it sees the caller's work.
+            overlapped.append(caller_worked.wait(timeout=10.0))
             eval_done.set()
             return {"val_loss": float(epoch), "epoch": epoch}
 
@@ -80,28 +88,18 @@ class TestAsyncEval:
         rt = SakuraRuntime()
         rt.install(svc)
 
-        t0 = time.perf_counter()
         # Submit one eval at end of epoch 0.
         rt.dispatch(OnEpochEnd(epoch=0, model="m", optimizer="o", metrics={},
                                 rank=0, world_size=1))
-        # Wait for the eval thread to actually start so this isn't a race.
-        assert eval_started.wait(timeout=1.0), "eval did not start within 1s"
-        # The caller (us) is free to do work — simulate 100ms of "training".
-        time.sleep(0.1)
-        caller_resumed = time.perf_counter()
-        # Drain at train_end — blocks for the remaining eval time.
+        # The caller is back while the eval is still in flight: that's the overlap.
+        assert not eval_done.is_set(), "OnEpochEnd waited for the eval to finish"
+        assert eval_started.wait(timeout=10.0), "eval did not start within 10s"
+        assert svc.history == []
+        caller_worked.set()  # the caller's "training" is done, the eval has not returned
+        # Drain at train_end: blocks until the eval returns.
         rt.dispatch(OnTrainEnd(model="m", history=[], rank=0, world_size=1))
-        total = time.perf_counter() - t0
 
-        # The caller resumed after ~100ms (its sleep), not after waiting for
-        # the full 150ms eval — that's the overlap.
-        caller_elapsed = caller_resumed - t0
-        assert caller_elapsed < 0.13, (
-            f"caller did not overlap with eval: returned after {caller_elapsed*1000:.0f}ms "
-            f"(threshold 130ms)"
-        )
-        # Total wallclock < serial sum (100ms + 150ms = 250ms). Allow slack.
-        assert total < 0.22, f"total {total*1000:.0f}ms exceeded overlap budget (220ms)"
+        assert overlapped == [True], "the eval did not run while the caller worked"
         assert eval_done.is_set()
         assert svc.history[0]["epoch"] == 0
         dispatcher.shutdown()

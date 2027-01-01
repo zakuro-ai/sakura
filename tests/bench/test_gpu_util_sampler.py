@@ -7,6 +7,8 @@ replays a captured nvidia-smi stream.
 from __future__ import annotations
 
 import subprocess
+import sys
+import types
 
 import pytest
 
@@ -157,3 +159,87 @@ def test_sakura_runner_threads_sampler_into_report(monkeypatch):
     assert report.gpu_util_max_pct == 99.0
     assert report.gpu_util_samples == 7
     assert report.gpu_mem_used_peak_mb == 123.0
+
+
+def test_start_pynvml_respects_cuda_visible_devices_and_shuts_down_on_error(monkeypatch):
+    calls: list[tuple] = []
+
+    fake_pynvml = types.SimpleNamespace(
+        nvmlInit=lambda: calls.append(("init",)),
+        nvmlShutdown=lambda: calls.append(("shutdown",)),
+        nvmlDeviceGetHandleByIndex=lambda idx: (calls.append(("idx", idx)), f"h-{idx}")[1],
+        nvmlDeviceGetHandleByUUID=lambda uuid: (calls.append(("uuid", uuid)), f"h-{uuid}")[1],
+    )
+    monkeypatch.setitem(sys.modules, "pynvml", fake_pynvml)
+
+    # 1. Integer CUDA_VISIBLE_DEVICES maps logical 0 -> physical 2.
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,3")
+    s = _GpuUtilSampler(device=0)
+    assert s._start_pynvml() is True
+    assert ("idx", 2) in calls
+
+    # 2. UUID CUDA_VISIBLE_DEVICES uses nvmlDeviceGetHandleByUUID.
+    calls.clear()
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-deadbeef-1234")
+    s2 = _GpuUtilSampler(device=0)
+    assert s2._start_pynvml() is True
+    assert ("uuid", "GPU-deadbeef-1234") in calls
+
+    # 3. Failure in nvmlDeviceGetHandleByIndex must call nvmlShutdown() before returning False.
+    calls.clear()
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
+
+    def _boom(idx):
+        calls.append(("idx", idx))
+        raise RuntimeError("invalid device")
+
+    fake_pynvml.nvmlDeviceGetHandleByIndex = _boom
+    s3 = _GpuUtilSampler(device=0)
+    assert s3._start_pynvml() is False
+    assert calls == [("init",), ("idx", 1), ("shutdown",)]
+
+
+def test_hf_and_lightning_runners_wire_cuda_sync_reset_peak_and_gpu_sampler(monkeypatch):
+    torch = pytest.importorskip("torch")
+    import sakura.bench.harness as H
+
+    wl = _tiny_workload(H, torch)
+
+    # --- HF Trainer path (uses lightweight fake transformers so it always runs) ---
+    hf_calls = {"reset": 0, "sync": 0}
+    monkeypatch.setattr(H, "_cuda_reset_peak", lambda: hf_calls.__setitem__("reset", hf_calls["reset"] + 1))
+    monkeypatch.setattr(H, "_cuda_sync", lambda: hf_calls.__setitem__("sync", hf_calls["sync"] + 1))
+    monkeypatch.setattr(H, "_GpuUtilSampler", _FakeSampler)
+
+    class _FakeTrainingArguments:
+        def __init__(self, **kw):
+            self.kw = kw
+
+    class _FakeTrainer:
+        def __init__(self, model, args, data_collator=None, train_dataset=None, callbacks=None):
+            self.model = model
+
+        def train(self):
+            return None
+
+    fake_tf = types.SimpleNamespace(Trainer=_FakeTrainer, TrainingArguments=_FakeTrainingArguments)
+    monkeypatch.setitem(sys.modules, "transformers", fake_tf)
+
+    hf_report = H.BaselineRunner(framework="hf-trainer").run(wl)
+    assert hf_calls == {"reset": 1, "sync": 1}
+    assert hf_report.gpu_util_mean_pct == 42.0
+    assert hf_report.gpu_util_max_pct == 99.0
+    assert hf_report.gpu_util_samples == 7
+    assert hf_report.gpu_mem_used_peak_mb == 123.0
+
+    # --- Lightning path ---
+    pytest.importorskip("lightning")
+    pl_calls = {"reset": 0, "sync": 0}
+    monkeypatch.setattr(H, "_cuda_reset_peak", lambda: pl_calls.__setitem__("reset", pl_calls["reset"] + 1))
+    monkeypatch.setattr(H, "_cuda_sync", lambda: pl_calls.__setitem__("sync", pl_calls["sync"] + 1))
+    pl_report = H.BaselineRunner(framework="lightning").run(wl)
+    assert pl_calls == {"reset": 1, "sync": 1}
+    assert pl_report.gpu_util_mean_pct == 42.0
+    assert pl_report.gpu_util_max_pct == 99.0
+    assert pl_report.gpu_util_samples == 7
+    assert pl_report.gpu_mem_used_peak_mb == 123.0

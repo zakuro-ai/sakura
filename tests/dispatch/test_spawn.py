@@ -57,3 +57,16 @@ def test_other_errors_pass_through():
     with pytest.raises(RuntimeError) as ei:
         spawn_worker(sup, ["w"])
     assert STARTUP_TIMEOUT_ENV_VAR not in str(ei.value)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf"), 0.0, -1.0, 1e300, True])
+def test_explicit_non_finite_or_non_positive_timeout_is_rejected(bad):
+    with pytest.raises(ValueError, match="startup_timeout_s"):
+        resolve_startup_timeout_s(bad)
+
+
+@pytest.mark.parametrize("bad", ["nan", "inf", "-inf", "0", "-5", "1e300"])
+def test_env_non_finite_or_non_positive_timeout_is_rejected(monkeypatch, bad):
+    monkeypatch.setenv(STARTUP_TIMEOUT_ENV_VAR, bad)
+    with pytest.raises(ValueError, match=STARTUP_TIMEOUT_ENV_VAR):
+        resolve_startup_timeout_s()

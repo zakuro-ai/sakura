@@ -11,6 +11,7 @@ from sakura.events import (
     OnTrainBegin,
     OnTrainEnd,
     OnTrainStepBegin,
+    OnTrainStepEnd,
 )
 
 
@@ -41,6 +42,38 @@ class TestEventTypes:
     def test_on_optimizer_step(self):
         evt = OnOptimizerStep(optimizer="o", rank=0, world_size=1)
         assert evt.optimizer == "o"
+
+    def test_on_train_step_end_carries_step_global_step_loss_and_samples(self):
+        evt = OnTrainStepEnd(step=3, global_step=17, loss=0.5, samples_seen=128, rank=1, world_size=2)
+        assert (evt.step, evt.global_step, evt.loss, evt.samples_seen) == (3, 17, 0.5, 128)
+        assert (evt.rank, evt.world_size) == (1, 2)
+        assert OnTrainStepEnd.name() == "on_train_step_end"
+        bare = OnTrainStepEnd(step=0, global_step=0, rank=0, world_size=1)
+        assert bare.loss is None and bare.samples_seen is None
+
+    def test_events_are_frozen(self):
+        import dataclasses
+
+        import pytest
+
+        evt = OnTrainStepEnd(step=0, global_step=0, rank=0, world_size=1)
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            evt.global_step = 1  # type: ignore[misc]
+
+    def test_global_step_is_optional_on_optimizer_step_and_epoch_end(self):
+        # Constructors written before global_step existed keep working.
+        assert OnOptimizerStep(optimizer="o", rank=0, world_size=1).global_step is None
+        assert OnEpochEnd(epoch=0, model="m", optimizer="o", rank=0, world_size=1).global_step is None
+        assert OnOptimizerStep(optimizer="o", global_step=4, rank=0, world_size=1).global_step == 4
+        assert OnEpochEnd(epoch=0, model="m", optimizer="o", metrics={}, global_step=9,
+                          rank=0, world_size=1).global_step == 9
+
+    def test_on_train_step_end_is_exported(self):
+        import sakura
+        import sakura.events
+
+        assert sakura.OnTrainStepEnd is OnTrainStepEnd
+        assert "OnTrainStepEnd" in sakura.__all__ and "OnTrainStepEnd" in sakura.events.__all__
 
     def test_on_save_carries_path_and_state_dict(self):
         evt = OnSave(path="/tmp/ckpt.pt", state_dict={"weights": 0}, rank=0, world_size=1)

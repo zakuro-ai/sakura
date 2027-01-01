@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sakura-ml"
-version = "1.2.2"
+version = "1.3.0"
 description = "Sakura: SOTA training services for PyTorch DDP / Lightning / HuggingFace Trainer."
 readme = "README.md"
 license = "BSD-3-Clause"
@@ -60,7 +60,7 @@ notebook = ["nbformat>=5.10", "nbclient>=0.10", "ipykernel>=6.29", "matplotlib>=
 dev = ["pytest", "pytest-cov", "mypy>=1.10", "sakura-ml[notebook]"]
 
 [project.urls]
-Homepage = "https://github.com/zakuro-ai/sakura"
+Homepage = "https://zakuro-ai.com/developers/frameworks"
 Documentation = "https://docs.zakuro-ai.com/sakura/overview"
 Repository = "https://github.com/zakuro-ai/sakura"
 Issues = "https://github.com/zakuro-ai/sakura/issues"
@@ -69,6 +69,7 @@ Changelog = "https://github.com/zakuro-ai/sakura/blob/master/CHANGELOG.md"
 [project.scripts]
 sakura-worker = "sakura.worker.__main__:main"
 sakura-bench = "sakura.bench.__main__:main"
+sakura-eval-watch = "sakura.eval_watch.__main__:main"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -158,6 +159,14 @@ module = [
     "skl2onnx.*",
     "onnxmltools",
     "onnxmltools.*",
+    # the chronos backend's forecasting stack, imported only inside its own venv
+    "chronos",
+    "chronos.*",
+    # the site_studio backend's model client, imported only inside its own venv
+    "anthropic",
+    "playwright",
+    "playwright.*",
+    "anthropic.*",
 ]
 ignore_missing_imports = true
 

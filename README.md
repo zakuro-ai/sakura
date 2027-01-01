@@ -9,6 +9,7 @@
 </p>
 
 <p align="center">
+  <a href="https://zakuro-ai.com/developers/frameworks"><b>Website</b></a> •
   <a href="https://docs.zakuro-ai.com/sakura/overview"><b>Documentation</b></a> •
   <a href="https://docs.zakuro-ai.com/sakura/quickstart">Quickstart</a> •
   <a href="https://docs.zakuro-ai.com/sakura/services">Services</a> •
@@ -40,6 +41,23 @@ No GPU, no dataset download, no build step: [`uv`](https://docs.astral.sh/uv/get
 
 Your numbers will differ (five runs on that Mac: 1.31x to 1.36x). On a 2017 4-core Intel laptop the same demo measures about 1.03x, because training there already keeps every core busy and there is nothing for evaluation to overlap with; the demo says so instead of hiding it. The whole demo is one file, [`demo.py`](demo.py); the Sakura part is about fifteen lines of `run_sakura()`.
 
+## Reproduce on Google Colab (CLI)
+
+Reproduce both CPU (`AsyncEval`, loopback `FederationService`) and CUDA GPU (`MixedPrecision`, `ActivationCheckpoint`, ResNet-50, GPT-2) benchmarks on a fresh Google Colab VM from your terminal with [`google-colab-cli`](https://github.com/googlecolab/google-colab-cli):
+
+```bash
+uv tool install google-colab-cli
+
+# CPU runtime: AsyncEval speedup + int8 loopback federation consensus
+colab run --timeout 0 examples/colab_repro.py
+
+# GPU runtime (T4/L4/A100): ResNet-50 MixedPrecision + AsyncEval, or GPT-2 ablation
+colab run --gpu T4 --timeout 0 examples/colab_repro.py --suite gpu-resnet50
+colab run --gpu T4 --timeout 0 examples/colab_repro.py --suite gpu-gpt2
+```
+
+`colab run` allocates a Colab VM, executes [`examples/colab_repro.py`](examples/colab_repro.py), streams the summary table to stdout, and releases the VM automatically.
+
 ## Use it
 
 ```bash
@@ -70,7 +88,7 @@ with SakuraRuntime() as rt:
 
 [`demo.py`](demo.py) is the complete, runnable version. Lightning and the Hugging Face Trainer take a callback instead of hook calls: see the [quickstart](https://docs.zakuro-ai.com/sakura/quickstart).
 
-Everything else is in the **[documentation](https://docs.zakuro-ai.com/sakura/overview)**: [install options](https://docs.zakuro-ai.com/install/sakura), [services](https://docs.zakuro-ai.com/sakura/services), [adapters and dispatchers](https://docs.zakuro-ai.com/sakura/adapters-dispatchers), [benchmarks](https://docs.zakuro-ai.com/sakura/benchmarks) and [migrating from 0.1](https://docs.zakuro-ai.com/sakura/migration). Sending work to a separate `sakura-worker` runs your callable there: read the [dispatch trust model](docs/dispatch.md) first. Sakura is part of [Zakuro](https://github.com/zakuro-ai/zakuro).
+Everything else is in the **[documentation](https://docs.zakuro-ai.com/sakura/overview)**: [install options](https://docs.zakuro-ai.com/install/sakura), [services](https://docs.zakuro-ai.com/sakura/services), [adapters and dispatchers](https://docs.zakuro-ai.com/sakura/adapters-dispatchers), [benchmarks](https://docs.zakuro-ai.com/sakura/benchmarks) and [migrating from 0.1](https://docs.zakuro-ai.com/sakura/migration). Sending work to a separate `sakura-worker` runs your callable there: read the [dispatch trust model](docs/dispatch.md) first. Sakura is part of [Zakuro AI](https://zakuro-ai.com) ([runtime repo](https://github.com/zakuro-ai/zakuro), [L'Atelier](https://zakuro-ai.com/atelier)).
 
 ---
 

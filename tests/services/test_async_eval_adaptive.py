@@ -461,3 +461,47 @@ class TestWarmupProfiler:
         assert svc.allocation["async_cost_ms"] == pytest.approx(80.0)
         assert disp.submits == 1  # only the one-time overhead probe
         disp.shutdown()
+
+    def test_run_async_final_epoch_prefers_device_eval_fn_over_sync_eval_fn(self):
+        """Final epoch in async mode cannot overlap: prefer device_eval_fn over
+        slow CPU sync_eval_fn (matching _run_sync)."""
+        model = _model(16)
+        disp = _SpyInThread()
+        called = {"device": 0, "sync": 0}
+
+        def dev_eval(m, vl):
+            called["device"] += 1
+            return {"val_loss": 0.2}
+
+        def sync_eval(m, vl):
+            called["sync"] += 1
+            return {"val_loss": 0.9}
+
+        svc = AsyncEval(
+            eval_fn=lambda e, p: {"val_loss": 0.5},
+            eval_payload=None,
+            dispatcher=disp,
+            sync_eval_fn=sync_eval,
+            device_eval_fn=dev_eval,
+            adaptive=False,
+            total_epochs=2,
+        )
+        _drive(svc, n_epochs=2, model=model)
+        assert called == {"device": 1, "sync": 0}
+        assert (1, "sync-final") in svc.decisions
+        by_epoch = {r["epoch"]: r["val_loss"] for r in svc.history}
+        assert by_epoch[1] == 0.2
+
+        # Also works when only device_eval_fn is provided (sync_eval_fn=None).
+        called["device"] = 0
+        svc2 = AsyncEval(
+            eval_fn=lambda e, p: {"val_loss": 0.5},
+            eval_payload=None,
+            dispatcher=disp,
+            device_eval_fn=dev_eval,
+            adaptive=False,
+            total_epochs=2,
+        )
+        _drive(svc2, n_epochs=2, model=model)
+        assert called["device"] == 1
+        assert (1, "sync-final") in svc2.decisions

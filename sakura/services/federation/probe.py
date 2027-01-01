@@ -25,6 +25,7 @@ from __future__ import annotations
 import math
 import socket
 import struct
+import sys
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
@@ -181,8 +182,9 @@ def codec_payload_bytes(kind: str, numel: int) -> int:
     k = _topk_k(_topk_density(kind))
     if base == "topk":  # u32 k || fp32 scales || u16 idx || int8 vals
         return 4 + nb * 4 + nb * k * 3
-    # topk2: u32 k || fp32 scales || u16 idx || packed crumbs
-    return 4 + nb * 4 + nb * k * 2 + (nb * k + 3) // 4
+    if base == "topk2":  # u32 k || fp32 scales || u16 idx || packed crumbs
+        return 4 + nb * 4 + nb * k * 2 + (nb * k + 3) // 4
+    raise ValueError(f"unknown codec {kind!r}")
 
 
 def round_bytes(kind: str, numel: int, shards: int, bn_numel: int) -> int:
@@ -194,7 +196,9 @@ def round_bytes(kind: str, numel: int, shards: int, bn_numel: int) -> int:
 
 def est_round_s(sample: LinkSample, up_bytes: int, down_bytes: int) -> float:
     """Gather leg + broadcast leg: one RTT and one serialization each."""
-    return 2.0 * sample.rtt_s + (up_bytes + down_bytes) / max(sample.bytes_per_s, 1e-9)
+    rtt = sample.rtt_s if math.isfinite(sample.rtt_s) and sample.rtt_s >= 0 else 0.0
+    bw = sample.bytes_per_s if math.isfinite(sample.bytes_per_s) and sample.bytes_per_s > 1e-9 else 1e-9
+    return 2.0 * rtt + (up_bytes + down_bytes) / bw
 
 
 def round_budget_s(gap_s: float, link_duty: float) -> float:
@@ -263,6 +267,8 @@ def plan_links(
 def tcp_rtt_s(sock: Optional[socket.socket]) -> Optional[float]:
     """Kernel smoothed RTT of a connected TCP socket (Linux TCP_INFO
     `tcpi_rtt`, microseconds at byte offset 68); None where unavailable."""
+    if not sys.platform.startswith("linux"):
+        return None
     opt = getattr(socket, "TCP_INFO", None)
     if sock is None or opt is None:
         return None
@@ -282,6 +288,9 @@ def sample_from_fullsync(
     """A FULL_SYNC moves `nbytes` and waits for one ack: goodput is the bytes
     over the elapsed time minus that RTT. Without an RTT the estimate stays
     conservative (the RTT and the worker's apply count as transfer time)."""
-    rtt = rtt_s if rtt_s is not None and math.isfinite(rtt_s) and rtt_s >= 0 else 0.0
-    xfer = max(elapsed_s - rtt, 1e-6)
-    return LinkSample(worker_id, nbytes / xfer, rtt)
+    rtt = float(rtt_s) if rtt_s is not None and math.isfinite(rtt_s) and rtt_s >= 0 else 0.0
+    if not math.isfinite(elapsed_s):
+        return LinkSample(worker_id, 0.0, rtt)
+    diff = float(elapsed_s) - rtt
+    xfer = diff if math.isfinite(diff) and diff > 1e-6 else 1e-6
+    return LinkSample(worker_id, max(0, int(nbytes)) / xfer, rtt)

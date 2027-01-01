@@ -9,8 +9,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
+import shutil
 import sys
+import weakref
 from typing import Any, Callable, Optional, cast
 
 from sakura.bench.harness import BaselineRunner, SakuraRunner, Workload
@@ -46,24 +49,50 @@ def _resolve_workload(name: str) -> Workload:
 def _make_async_eval(kwarg: Optional[str], workload: Workload) -> Any:
     """Build an AsyncEval bridged to the workload's eval_fn.
 
-    The harness loop populates `_bench_snapshot["state_dict"]` after each
-    epoch; the bridged eval_fn rebuilds the model from that state_dict and
-    runs the eval over a *materialized* val tensor pair (cached on the
-    first call). The DataLoader iterator's per-batch Python overhead would
-    otherwise hold the GIL and defeat the thread-overlap win — slicing
-    through a flat tensor pair is GIL-free for the inner forward pass.
+    Each async eval scores the snapshot submitted with it (the weights of its own
+    epoch, published by the harness loop through ``SakuraRuntime.snapshot``): the
+    persistent evaluator builds the model once per worker (``model_factory``) and
+    loads each ``snapshot["state_dict"]`` into it; the eval fn runs the eval
+    over a *materialized* val tensor pair (built on the first call from the
+    workload's val loader, on the CPU). The DataLoader iterator's per-batch Python
+    overhead would otherwise hold the GIL and defeat the thread-overlap win —
+    slicing through a flat tensor pair is GIL-free for the inner forward pass.
 
-    `kwarg` selects the dispatcher: `thread` (default), `local` (subprocess
-    over QUIC), or `in_thread` (synchronous, debug only — no overlap).
+    `kwarg` is a comma-separated list: the dispatcher, `thread` (default),
+    `local` (subprocess over QUIC), or `in_thread` (synchronous, debug only — no
+    overlap), then optionally streaming eval: `every_steps=N` (an eval every N
+    steps), `duty=D` (let the interval follow a target duty cycle D, starting at
+    N), `max_every_steps=M`. Example: `async_eval:thread,every_steps=50,duty=0.2`.
     """
+    from sakura.bench.harness import _DeviceLoader
     from sakura.services.async_eval import AsyncEval
 
-    dispatcher = _resolve_dispatcher(kwarg)
+    kinds: list[str] = []
+    stream: dict[str, Any] = {}
+    for tok in (t.strip() for t in (kwarg or "").split(",") if t.strip()):
+        key, sep, value = tok.partition("=")
+        if not sep:
+            kinds.append(tok)
+        elif key == "every_steps":
+            stream["every_steps"] = int(value)
+        elif key == "duty":
+            stream["target_duty_cycle"] = float(value)
+        elif key == "max_every_steps":
+            stream["max_every_steps"] = int(value)
+        else:
+            raise ValueError(f"unknown async_eval option {key!r} in {kwarg!r}")
+    if len(kinds) > 1:
+        raise ValueError(f"async_eval takes one dispatcher kind, got {kwarg!r}")
+    dispatcher = _resolve_dispatcher(kinds[0] if kinds else None)
 
-    # Bridge state: state_dict snapshot updated each epoch by the harness;
-    # val_x / val_y materialized lazily on first eval call from val_loader.
-    snapshot: dict[str, Any] = {"state_dict": None, "val_loader": None,
-                                "val_x": None, "val_y": None}
+    # Validation data, read once from the workload on first use: the loader pinned to the CPU (eval must not
+    # contend with training for the device) and its batches as one tensor pair.
+    val: dict[str, Any] = {"loader": None, "x": None, "y": None, "ready": False}
+
+    def _val_loader() -> Any:
+        if val["loader"] is None:
+            val["loader"] = _DeviceLoader(workload.make_val_loader(), "cpu")
+        return val["loader"]
 
     def _materialize_val(loader: Any) -> tuple[Any, Any]:
         import torch
@@ -75,46 +104,92 @@ def _make_async_eval(kwarg: Optional[str], workload: Workload) -> Any:
             else:
                 # Bail to the loader path for non-(x, y) workloads.
                 return None, None
-        if not xs:
+        if not xs or not all(isinstance(y, torch.Tensor) for y in ys):
             return None, None
-        return torch.cat(xs), torch.cat(ys)
+        try:
+            y_cat = torch.cat(ys)
+            if all(isinstance(x, torch.Tensor) for x in xs):
+                return torch.cat(xs), y_cat
+            if all(isinstance(x, dict) for x in xs):
+                keys = xs[0].keys()
+                if not keys or any(x.keys() != keys for x in xs):
+                    return None, None
+                x_cat: dict[str, Any] = {}
+                for k in keys:
+                    vals = [x[k] for x in xs]
+                    if not all(isinstance(v, torch.Tensor) for v in vals):
+                        return None, None
+                    x_cat[k] = torch.cat(vals)
+                return x_cat, y_cat
+        except RuntimeError:
+            # Variable-length batches that cannot concatenate cleanly: fall back to loader.
+            return None, None
+        return None, None
 
-    def bridged_eval_fn(epoch: int, payload: Any) -> dict[str, Any]:
+    def bridged_eval_fn(epoch: int, payload: Any, model: Any = None,
+                        snapshot: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         import torch
-        sd = snapshot["state_dict"]
-        if sd is None:
+        if snapshot is None:
             return {"epoch": epoch, "skipped": True, "reason": "no-snapshot"}
+        sd = snapshot["state_dict"]
+        if model is None:  # no persistent evaluator: build a model for this eval
+            model = workload.make_model()
+            model.load_state_dict(sd)
         # Materialize val tensors once. The eval thread does this on its
         # first call so the data lives in shared memory and the inner loop
         # is pure tensor slicing — torch matmul releases the GIL.
-        if snapshot["val_x"] is None:
-            x, y = _materialize_val(snapshot["val_loader"])
-            snapshot["val_x"], snapshot["val_y"] = x, y
-        val_x, val_y = snapshot["val_x"], snapshot["val_y"]
+        if not val["ready"]:
+            val["x"], val["y"] = _materialize_val(_val_loader())
+            val["ready"] = True
+        val_x, val_y = val["x"], val["y"]
         if val_x is None:
             # Workload's batches aren't (x, y) tuples — fall back to the
             # DataLoader path. Loses some overlap but stays correct.
-            m = workload.make_model()
-            m.load_state_dict(sd)
-            return workload.eval_fn(m, snapshot["val_loader"])
+            return workload.eval_fn(model, _val_loader())
         # Tensor-slice eval path.
-        m = workload.make_model()
-        m.load_state_dict(sd)
+        m = model
         m.eval()
         bs = 64
         correct = total = 0
         loss_sum = 0.0
+        is_seq_lm = False
+        n_rows = int(val_y.shape[0])
         with torch.no_grad():
-            for i in range(0, val_x.shape[0], bs):
-                xb = val_x[i:i+bs]
-                yb = val_y[i:i+bs]
+            for i in range(0, n_rows, bs):
+                xb = (
+                    {k: v[i:i + bs] for k, v in val_x.items()}
+                    if isinstance(val_x, dict)
+                    else val_x[i:i + bs]
+                )
+                yb = val_y[i:i + bs]
                 logits = m(xb)
-                loss_sum += float(torch.nn.functional.cross_entropy(logits, yb, reduction="sum"))
-                correct += int((logits.argmax(dim=-1) == yb).sum())
+                if not isinstance(logits, torch.Tensor) and hasattr(logits, "logits"):
+                    logits = logits.logits
+                if logits.ndim == 3 and yb.ndim == 2:
+                    is_seq_lm = True
+                    if logits.shape[1] == yb.shape[1] and logits.shape[2] != yb.shape[1]:
+                        # (B, T, V) logits -> flatten to (B*T, V) / (B*T,)
+                        flat_logits = logits.reshape(-1, logits.shape[-1])
+                        flat_y = yb.reshape(-1)
+                        loss_sum += float(torch.nn.functional.cross_entropy(flat_logits, flat_y, reduction="sum"))
+                        correct += int((flat_logits.argmax(dim=-1) == flat_y).sum())
+                    else:
+                        # (B, V, T) channel-first logits (e.g. GPTLMWrapper)
+                        loss_sum += float(torch.nn.functional.cross_entropy(logits, yb, reduction="sum"))
+                        correct += int((logits.argmax(dim=1) == yb).sum())
+                else:
+                    loss_sum += float(torch.nn.functional.cross_entropy(logits, yb, reduction="sum"))
+                    correct += int((logits.argmax(dim=-1) == yb).sum())
                 total += int(yb.numel())
-        return {"val_loss": loss_sum / max(total, 1),
-                "val_acc": correct / max(total, 1),
-                "epoch": epoch}
+        val_loss = loss_sum / max(total, 1)
+        out: dict[str, Any] = {
+            "val_loss": val_loss,
+            "val_acc": correct / max(total, 1),
+            "epoch": epoch,
+        }
+        if is_seq_lm:
+            out["perplexity"] = math.exp(min(val_loss, 80.0))
+        return out
 
     def sync_eval_fn(model: Any, val_loader: Any) -> dict[str, Any]:
         # Adaptive-gate sync/calibration path: evaluate a CPU copy of the live
@@ -151,8 +226,7 @@ def _make_async_eval(kwarg: Optional[str], workload: Workload) -> Any:
         # whole (possibly slow) CPU eval just to measure it. Returns milliseconds.
         import time
         import torch
-        loader = snapshot["val_loader"]
-        batches = list(loader) if loader is not None else []
+        batches = list(_val_loader())
         if not batches:
             return 0.0
         sd = {k: v.detach().cpu() if hasattr(v, "detach") else v
@@ -170,6 +244,7 @@ def _make_async_eval(kwarg: Optional[str], workload: Workload) -> Any:
         eval_fn=bridged_eval_fn,
         eval_payload=None,
         dispatcher=dispatcher,
+        model_factory=workload.make_model,  # persistent evaluator: built once per worker
         sync_eval_fn=sync_eval_fn,   # bug #1 fix: arms the adaptive gate
         device_eval_fn=device_eval_fn,  # warmup profiler: measure on-device eval
         cpu_probe_fn=cpu_probe_fn,      # warmup profiler: cheap CPU-eval estimate
@@ -179,8 +254,8 @@ def _make_async_eval(kwarg: Optional[str], workload: Workload) -> Any:
         total_epochs=workload.epochs,
         max_pending=1,
         on_backpressure="skip",  # never stall training; skip eval if it can't keep up
+        **stream,
     )
-    svc._bench_snapshot = snapshot  # type: ignore[attr-defined]  # bridge surface read by the harness loop
     return svc
 
 
@@ -206,36 +281,51 @@ def _resolve_dispatcher(kind: Optional[str]) -> Any:
 
 
 def _make_async_checkpoint(kwarg: Optional[str], workload: Workload) -> Any:
-    """Build an AsyncCheckpoint that snapshots the model each epoch.
+    """Build an AsyncCheckpoint that writes the model each epoch, or the best one.
 
-    The harness loop populates `_bench_snapshot["state_dict"]` after each
-    epoch; AsyncCheckpoint's state_provider reads it. Writes go to a
-    per-run temp directory under the system tempdir; for production use
-    callers should construct AsyncCheckpoint directly with a real `dir`.
+    Without a ``state_provider`` it writes the ``state_dict`` of the snapshot the
+    harness loop publishes at each epoch end (``SakuraRuntime.snapshot``, shared
+    with AsyncEval). Writes go to a per-run temp directory under the system
+    tempdir; for production use callers should construct AsyncCheckpoint
+    directly with a real `dir`.
 
-    `kwarg` selects the dispatcher: `thread` (default), `local` (subprocess
-    over QUIC), or `in_thread` (synchronous, debug only — no overlap).
+    `kwarg` is a comma-separated list: a dispatcher kind, `thread` (default),
+    `local` (subprocess over QUIC) or `in_thread` (synchronous, debug only — no
+    overlap), and optionally `best` (keep the checkpoint with the lowest
+    `val_loss` from AsyncEval's results, ``every="best", source="async_eval"``)
+    or `best-sync` (the same from ``OnEpochEnd.metrics``, i.e. the loop's own
+    synchronous eval). Examples: `async_checkpoint:best`, `async_checkpoint:in_thread,best-sync`.
     """
     import tempfile
     from sakura.services.async_checkpoint import AsyncCheckpoint
 
-    dispatcher = _resolve_dispatcher(kwarg)
-    snapshot: dict[str, Any] = {"state_dict": None, "val_loader": None,
-                                "val_x": None, "val_y": None}
+    tokens = [t.strip().lower() for t in (kwarg or "").split(",") if t.strip()]
+    modes = [t for t in tokens if t in ("best", "best-sync")]
+    kinds = [t for t in tokens if t not in ("best", "best-sync")]
+    if len(modes) > 1 or len(kinds) > 1:
+        raise ValueError(f"async_checkpoint takes one dispatcher kind and one of best / best-sync, got {kwarg!r}")
+    dispatcher = _resolve_dispatcher(kinds[0] if kinds else None)
     out_dir = tempfile.mkdtemp(prefix=f"sakura-bench-ckpt-{workload.name}-")
 
-    def state_provider() -> Any:
-        return snapshot["state_dict"]
-
+    every: Any = "epoch"
+    options: dict[str, Any] = {}
+    if modes:
+        every = "best"
+        options = {"metric": "val_loss", "mode": "min"}
+        if modes[0] == "best":
+            options["source"] = "async_eval"
     svc = AsyncCheckpoint(
         dir=out_dir,
         dispatcher=dispatcher,
-        state_provider=state_provider,
-        every="epoch",
+        every=every,
         keep=None,  # bench mode: don't bother rotating; tempdir is disposable
+        **options,
     )
-    svc._bench_snapshot = snapshot  # type: ignore[attr-defined]  # bridge surface — same shape as async_eval
     svc._bench_out_dir = out_dir  # type: ignore[attr-defined]  # exposed for tests / cleanup
+    # Remove the disposable tempdir automatically when svc is collected or at interpreter exit.
+    svc._bench_cleanup = weakref.finalize(  # type: ignore[attr-defined]
+        svc, shutil.rmtree, out_dir, True
+    )
     return svc
 
 
@@ -331,6 +421,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 "time-to-target mode requires a target: pass --target-metric and "
                 "--target-value, or choose a workload with metric_target set."
             )
+    services: list[Any] = []
     if args.runner == "baseline":
         runner = BaselineRunner(
             framework=args.framework, mode=args.mode, max_epochs=args.max_epochs,
@@ -346,23 +437,40 @@ def _cmd_run(args: argparse.Namespace) -> int:
     else:
         raise ValueError(f"unknown runner {args.runner!r}")
 
-    report = runner.run(wl)
+    try:
+        report = runner.run(wl)
 
-    out_path = args.output
-    if os.path.isdir(out_path):
-        # Auto-name: <workload>-<runner>-<framework>.json
-        out_path = os.path.join(out_path, f"{args.workload}-{args.runner}-{args.framework}.json")
-    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
-    with open(out_path, "w", encoding="utf-8") as f:
-        f.write(report.to_json())
-    print(f"wrote: {out_path}")
-    print(f"elapsed: {report.elapsed_secs:.2f}s  samples/sec: {report.samples_per_sec:.1f}")
-    if report.reached_target is not None:
-        print(f"reached_target: {report.reached_target}  "
-              f"epochs_to_target: {report.epochs_to_target}")
-    if report.final_metrics:
-        print(f"final: {json.dumps(report.final_metrics)}")
-    return 0
+        out_path = args.output
+        if os.path.isdir(out_path):
+            # Auto-name: <workload>-<runner>-<framework>.json
+            out_path = os.path.join(out_path, f"{args.workload}-{args.runner}-{args.framework}.json")
+        os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+        with open(out_path, "w", encoding="utf-8") as f:
+            f.write(report.to_json())
+        print(f"wrote: {out_path}")
+        print(f"elapsed: {report.elapsed_secs:.2f}s  samples/sec: {report.samples_per_sec:.1f}")
+        if report.reached_target is not None:
+            print(f"reached_target: {report.reached_target}  "
+                  f"epochs_to_target: {report.epochs_to_target}")
+        if report.target_step is not None:
+            print(f"target_step: {report.target_step}  stop_step: {report.stop_step}  "
+                  f"stop_delay_steps: {report.stop_delay_steps}")
+        if report.final_metrics:
+            print(f"final: {json.dumps(report.final_metrics)}")
+        for svc in services:
+            best = getattr(svc, "best", None)
+            if best:
+                print(f"best checkpoint: {json.dumps(best)}")
+        return 0
+    finally:
+        for svc in services:
+            cleanup = getattr(svc, "_bench_cleanup", None)
+            if callable(cleanup):
+                cleanup()
+            else:
+                out_dir = getattr(svc, "_bench_out_dir", None)
+                if isinstance(out_dir, str):
+                    shutil.rmtree(out_dir, ignore_errors=True)
 
 
 def _cmd_compare(args: argparse.Namespace) -> int:

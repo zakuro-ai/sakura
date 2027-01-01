@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import json
 import logging
+import math
 import os
 import socket
 import threading
@@ -200,7 +201,7 @@ class Leader:
         # restarted leader must resume, not re-init from seed: a fresh random
         # anchor would FULL_SYNC over every trained worker on reconnect.
         if persist_path and os.path.exists(persist_path):
-            st = torch.load(persist_path, map_location="cpu")
+            st = torch.load(persist_path, map_location="cpu", weights_only=True)
             self.round = st["round"]
             self.anchor.copy_(st["anchor"])
             self.bn.copy_(st["bn"])
@@ -243,9 +244,14 @@ class Leader:
             ).start()
 
     def _handshake(self, s: socket.socket, addr: Any) -> None:
+        registered_ctl: Optional[Tuple[_WorkerConn, int]] = None
         try:
             ftype, _, payload = recv_frame(s, time.monotonic() + IO_TIMEOUT)
             hello = json.loads(payload)
+            if not isinstance(hello, dict):
+                raise TypeError(
+                    f"handshake payload must be a JSON object, got {type(hello).__name__}"
+                )
             # never echo `hello` itself: it may carry the join token
             assert ftype == FT_HELLO, f"handshake mismatch (frame type {ftype})"
             # The torch base-version need NOT match the leader's. The wire is
@@ -266,6 +272,9 @@ class Leader:
                 hello["role"],
                 hello.get("stripe", 0),
             )
+            if role == "ctl":
+                last_committed = int(hello["last_committed"])
+                their_hash = bytes.fromhex(hello["anchor_hash16"])
             wc = self._roster_entry(wid, hello.get("join_token"))
             ack = json.dumps(
                 {
@@ -281,7 +290,7 @@ class Leader:
                     old = wc.ctl
                     wc.ctl = s
                     wc.region = hello.get("region", wc.region)
-                    wc.last_committed = int(hello["last_committed"])
+                    wc.last_committed = last_committed
                     wc.alive = True
                     wc.syncing = True  # hidden from rounds until resync settles
                     # replacing a socket invalidates every thread blocked on the
@@ -289,6 +298,7 @@ class Leader:
                     # sees WireDead on the OLD ctl, passes its gen guard, and
                     # _drop()s the brand-new sockets.
                     wc.gen += 1
+                    registered_ctl = (wc, wc.gen)
                 shutclose(old)
                 wc.send(FT_HELLO_ACK, self.round, ack)  # under send_lock
                 try:
@@ -296,17 +306,24 @@ class Leader:
                     # interleave ROUND_BEGIN into the sync stream.
                     with self.round_mutex:
                         sample_before = self._fullsync_samples.get(wid)
-                        self._resync_if_needed(
-                            wc, bytes.fromhex(hello["anchor_hash16"])
-                        )
+                        self._resync_if_needed(wc, their_hash)
                         # still under the mutex: the very next round sees
                         # the (re)joined worker as a participant (SAK-0014)
                         wc.syncing = False
                         if self._bootstrapped:
                             self._replan_on_join(wid, sample_before)
-                except WireDead as e:
+                except (
+                    WireDead,
+                    KeyError,
+                    ValueError,
+                    TypeError,
+                    json.JSONDecodeError,
+                ) as e:
                     log.warning("resync of %s failed: %s", wid, e)
-                    self._drop(wc)
+                    if wc.gen == registered_ctl[1]:
+                        self._drop(wc)
+                    shutclose(s)
+                    return
             else:
                 send_frame(
                     s, FT_HELLO_ACK, self.round, ack
@@ -322,8 +339,17 @@ class Leader:
                 stripe,
                 hello.get("last_committed"),
             )
-        except (WireDead, AssertionError, KeyError, json.JSONDecodeError) as e:
+        except (
+            WireDead,
+            AssertionError,
+            KeyError,
+            ValueError,
+            TypeError,
+            json.JSONDecodeError,
+        ) as e:
             log.warning("handshake failed from %s: %s", addr, e)
+            if registered_ctl is not None and registered_ctl[0].gen == registered_ctl[1]:
+                self._drop(registered_ctl[0])
             shutclose(s)
 
     # --- membership (SAK-0014) ---
@@ -463,20 +489,25 @@ class Leader:
                 raise WireDead(f"bad upload meta {ftype}/{frnd}")
             meta = json.loads(payload)
             plen = int(meta["plen"])
-            float(meta["n_samples"])  # validate HERE: a bad key/type must
+            n_samples = float(meta["n_samples"])  # validate HERE: a bad key/type/value must
+            if not math.isfinite(n_samples) or n_samples < 0:  # drop THIS worker, not the round
+                raise ValueError(f"invalid n_samples {n_samples!r}")
             if not 0 <= plen <= (1 << 31):  # drop THIS worker, not the round
                 raise WireDead(f"absurd upload plen {plen}")
             buf = bytearray(plen)
-            stripes = sorted(wc.data.keys())
-            shares = [plen // len(stripes)] * len(stripes)
+            with self.lock:
+                if wc.gen != gen or not wc.data:
+                    raise WireDead(f"{wc.worker_id}: no data stripes")
+                stripe_socks = [(st, wc.data[st]) for st in sorted(wc.data.keys())]
+            shares = [plen // len(stripe_socks)] * len(stripe_socks)
             shares[-1] += plen - sum(shares)
             threads = [
                 ExThread(
                     recv_blob,
-                    (wc.data[st], FT_UPLOAD_CHUNK, rnd, share, buf),
+                    (sock, FT_UPLOAD_CHUNK, rnd, share, buf),
                     name=f"gather-{wc.worker_id}-{st}",
                 )
-                for st, share in zip(stripes, shares)
+                for (st, sock), share in zip(stripe_socks, shares)
             ]
             for t in threads:
                 t.start()
@@ -604,6 +635,7 @@ class Leader:
         # at their broadcast wait until the round ceiling).
         try:
             deltas, bns, ws, metas = [], [], [], []
+            ema_updates: List[Tuple[_WorkerConn, float]] = []
             for wid, (meta, payload, bn_payload) in uploads.items():
                 try:
                     up_codec = up_codecs[wid]
@@ -615,26 +647,43 @@ class Leader:
                     if not torch.isfinite(d).all():
                         raise FloatingPointError("non-finite delta")
                     n = float(meta["n_samples"])
+                    if not math.isfinite(n) or n < 0:
+                        raise ValueError(f"invalid n_samples {n!r}")
+                    bn_vec = f32_from(bn_payload)
+                    if bn_vec.numel() != self.fs.bn_numel:
+                        raise ValueError(
+                            f"bn payload numel {bn_vec.numel()} != expected {self.fs.bn_numel}"
+                        )
+                    if not torch.isfinite(bn_vec).all():
+                        raise FloatingPointError("non-finite bn payload")
                 except Exception as e:  # noqa: BLE001 — confine to this worker
                     log.error("bad upload from %s (%s) — dropped", wid, e)
                     self._drop(self.workers[wid])
                     continue
                 wc = self.workers[wid]
-                wc.ema_n = n if wc.ema_n == 0 else 0.8 * wc.ema_n + 0.2 * n
+                new_ema = n if wc.ema_n == 0 else 0.8 * wc.ema_n + 0.2 * n
+                ema_updates.append((wc, new_ema))
                 deltas.append(d)
-                bns.append(f32_from(bn_payload))
-                ws.append(wc.ema_n)
+                bns.append(bn_vec)
+                ws.append(new_ema)
                 metas.append((wid, meta))
             if not deltas:
                 self._abort(rnd, parts)
                 return None
             W = sum(ws)
+            if not math.isfinite(W) or W <= 0:
+                ws = [1.0] * len(ws)
+                W = float(len(ws))
+            bn_merged = merge_bn_pooled(bns, ws, self.mean_mask, self.var_mask)
+            bn_bytes = bn_merged.numpy().tobytes()
             dbar = torch.zeros(hi - lo)
             for d, wgt in zip(deltas, ws):
                 dbar.add_(d, alpha=wgt / W)
             # outer optimizer (G1): momentum on the aggregated pseudo-gradient.
             # "plain" == the original FedAvg behaviour (η_out=1, μ=0).
-            m_slice = self.outer_m[lo:hi] if self.outer_m is not None else None
+            # Stage mutations on sliced clones so an aborted round never leaves
+            # self.outer_m / self.outer_buf / self.outer_steps / self.ef_bcast mutated.
+            m_staged = self.outer_m[lo:hi].clone() if self.outer_m is not None else None
             # optional momentum warmup (SAKURA_MU_WARMUP=N rounds): at high
             # round frequency the first deltas otherwise replay through the
             # momentum buffer at ~1/(1-mu) gain before averaging stabilizes.
@@ -642,26 +691,25 @@ class Leader:
             mu_warm = int(os.environ.get("SAKURA_MU_WARMUP", "0"))
             if mu_warm > 0:
                 mu = mu * min(1.0, (self.round + 1) / mu_warm)
-            buf_slice = self.outer_buf[lo:hi] if self.outer_buf is not None else None
+            buf_staged = (
+                self.outer_buf[lo:hi].clone() if self.outer_buf is not None else None
+            )
             n_up = self.outer_steps.get(lo, 0) + 1
-            self.outer_steps[lo] = n_up
             update = outer_step(
-                dbar, m_slice, self.outer_kind, self.outer_lr, mu,
-                buf=buf_slice, step=n_up, delay=self.outer_delay,
+                dbar, m_staged, self.outer_kind, self.outer_lr, mu,
+                buf=buf_staged, step=n_up, delay=self.outer_delay,
             )
             update = self._fold_update(update, lo, hi)
             # broadcast-side (dual-side) error feedback for any lossy codec.
             # outer "ef" (SparseLoCo): the residual is the momentum, decayed by μ.
+            ef_new: Optional[torch.Tensor] = None
             if self.ef_bcast is not None:
                 beta = ef_decay(self.outer_kind, mu)
                 ef_slice = self.ef_bcast[lo:hi]
                 update = update + (ef_slice if beta == 1.0 else ef_slice * beta)
                 payload, ef_new, contraction = codec_encode(update, None, self.codec)
-                self.ef_bcast[lo:hi].copy_(ef_new)
             else:
                 payload, _, contraction = codec_encode(update, None, self.codec)
-            bn_merged = merge_bn_pooled(bns, ws, self.mean_mask, self.var_mask)
-            bn_bytes = bn_merged.numpy().tobytes()
         except Exception:  # noqa: BLE001 — pre-commit failure: abort cleanly
             log.exception("round %d aggregation failed", rnd)
             self._abort(rnd, parts)
@@ -675,14 +723,30 @@ class Leader:
         pre_hash = anchor_hash16(self.anchor, self.bn)
         apply_round_to_anchor(self.anchor, payload, self.codec, lo, hi)
         self.bn.copy_(bn_merged)
+        for wc, new_ema in ema_updates:
+            wc.ema_n = new_ema
+        if self.outer_m is not None and m_staged is not None:
+            self.outer_m[lo:hi].copy_(m_staged)
+        if self.outer_buf is not None and buf_staged is not None:
+            self.outer_buf[lo:hi].copy_(buf_staged)
+        self.outer_steps[lo] = n_up
+        if self.ef_bcast is not None and ef_new is not None:
+            self.ef_bcast[lo:hi].copy_(ef_new)
         our_hash = anchor_hash16(self.anchor, self.bn)
 
         # broadcast + collect acks
         t_bc0 = time.monotonic()
         acked = []
-        for wc in [w for w in parts if w.alive and w.worker_id in uploads]:
-            if wc.gen != gens[wc.worker_id]:
-                continue  # reconnected mid-round: resync path owns it now
+        for wc in [w for w in parts if w.worker_id in uploads]:
+            with self.lock:
+                if not wc.alive or wc.gen != gens[wc.worker_id]:
+                    continue  # dropped or reconnected mid-round: resync path owns it now
+                stripes = sorted(wc.data.keys())
+            if not stripes:
+                log.warning("broadcast to %s failed: no data stripes", wc.worker_id)
+                if wc.gen == gens[wc.worker_id]:
+                    self._drop(wc)
+                continue
             try:
                 wc.send(
                     FT_BCAST_META,
@@ -695,7 +759,12 @@ class Leader:
                         }
                     ).encode(),
                 )
-                stripes = sorted(wc.data.keys())
+                with self.lock:
+                    if not wc.alive or wc.gen != gens[wc.worker_id]:
+                        continue
+                    stripes = sorted(wc.data.keys())
+                if not stripes:
+                    raise WireDead(f"{wc.worker_id}: no data stripes")
                 view = memoryview(payload)
                 shares = [len(payload) // len(stripes)] * len(stripes)
                 shares[-1] += len(payload) - sum(shares)
@@ -716,7 +785,8 @@ class Leader:
                 acked.append(wc)
             except WireDead as e:
                 log.warning("broadcast to %s failed: %s", wc.worker_id, e)
-                self._drop(wc)
+                if wc.gen == gens[wc.worker_id]:
+                    self._drop(wc)
         t_bcast = time.monotonic() - t_bc0
         ok_hash = True
         for wc in acked:
@@ -739,9 +809,17 @@ class Leader:
                     self._drop(wc)  # reconnect path triggers FULL_SYNC
                 else:
                     wc.last_committed = rnd
-            except (WireDead, AssertionError, json.JSONDecodeError) as e:
+            except (
+                WireDead,
+                AssertionError,
+                KeyError,
+                ValueError,
+                TypeError,
+                json.JSONDecodeError,
+            ) as e:
                 log.warning("ack failed for %s: %s", wc.worker_id, e)
-                self._drop(wc)
+                if wc.gen == gens[wc.worker_id]:
+                    self._drop(wc)
 
         self.round = rnd
         self.retained = (rnd, payload, bn_bytes, lo, hi, pre_hash)
@@ -835,7 +913,7 @@ class Leader:
             shards: List[int] = []
             for wid, meta in metas:
                 win = float(meta.get("window_s") or 0.0)
-                if win > 0:
+                if math.isfinite(win) and win > 0:
                     rates[wid] = float(meta["n_samples"]) / win
                 sz = meta.get("shard_size")
                 if isinstance(sz, int) and sz > 0:

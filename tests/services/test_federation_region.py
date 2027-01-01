@@ -728,3 +728,158 @@ class TestWorkerFailover:
         late = [r for r in h.root.stats if r["round"] > cut + 1]
         assert late and all(r["participants"] == ["agg-eu"] for r in late)
         assert dead.global_stats  # us took part before it died
+
+
+class TestRegionInt2ErrorFeedback:
+    """P0: RegionAggregator treats int2 (and topk2) as lossy so ef_up is
+    initialized and accumulates quantization residual across root rounds."""
+
+    def test_connect_and_restore_enable_ef_up_for_int2(self, tmp_path):
+        import json as _json
+        from sakura.services.federation.codec import codec_decode, codec_encode
+        from sakura.services.federation.transport import (
+            CHUNK_HDR,
+            FT_ACK_APPLIED,
+            FT_BCAST_CHUNK,
+            FT_BCAST_META,
+            FT_HELLO,
+            FT_HELLO_ACK,
+            FT_UPLOAD_CHUNK,
+            FT_UPLOAD_META,
+            recv_blob,
+            recv_ctl,
+            send_frame,
+        )
+
+        agg = RegionAggregator(
+            model_fn=TinyNet,
+            port=0,
+            expected=[],
+            region="x",
+            root_host="127.0.0.1",
+            root_port=0,
+            codec="int2",
+        )
+        n = agg.fs.numel
+
+        srv_ctl, cli_ctl = socket.socketpair()
+        srv_d0, cli_d0 = socket.socketpair()
+        srv_d1, cli_d1 = socket.socketpair()
+        agg.ctl = cli_ctl
+        agg.data = {0: cli_d0, 1: cli_d1}
+        agg.g_round = 0
+        # Exercise _connect_root codec initialization path directly using a tiny server
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        port = srv.getsockname()[1]
+
+        def _fake_root_accept():
+            for _ in range(3):
+                c, _ = srv.accept()
+                ft, _, _ = recv_ctl(c, time.monotonic() + 5.0)
+                assert ft == FT_HELLO
+                ack = {
+                    "round": 0,
+                    "codec": "int2",
+                    "numel": n,
+                    "bn_numel": agg.fs.bn_numel,
+                    "shards": 1,
+                }
+                send_frame(c, FT_HELLO_ACK, 0, _json.dumps(ack).encode())
+                c.close()
+
+        t_srv = threading.Thread(target=_fake_root_accept, daemon=True)
+        t_srv.start()
+        agg2 = RegionAggregator(
+            model_fn=TinyNet,
+            port=0,
+            expected=[],
+            region="x",
+            root_host="127.0.0.1",
+            root_port=port,
+            codec="int2",
+        )
+        agg2._connect_root()
+        t_srv.join(5.0)
+        srv.close()
+        agg2._close_root()
+        assert agg2.root_codec == "int2"
+        assert agg2.root_up_codec == "int2"
+        assert agg2.ef_up is not None and agg2.ef_up.shape == (n,)
+
+        # Multi-round _root_round over socketpairs accumulates non-zero int2 EF residual
+        agg.root_codec = "int2"
+        agg.root_up_codec = "int2"
+        agg.ef_up = torch.zeros(n)
+
+        def _root_responder_clean():
+            for rnd in (1, 2):
+                ft, frnd, upl = recv_ctl(srv_ctl, time.monotonic() + 5.0)
+                assert ft == FT_UPLOAD_META and frnd == rnd
+                meta = _json.loads(upl)
+                up_buf = bytearray(meta["plen"])
+                half = meta["plen"] // 2
+                t0 = threading.Thread(target=recv_blob, args=(srv_d0, FT_UPLOAD_CHUNK, rnd, half, up_buf))
+                t1 = threading.Thread(target=recv_blob, args=(srv_d1, FT_UPLOAD_CHUNK, rnd, meta["plen"] - half, up_buf))
+                t0.start()
+                t1.start()
+                t0.join(5.0)
+                t1.join(5.0)
+                recv_ctl(srv_ctl, time.monotonic() + 5.0)
+                deq_up = codec_decode(bytes(up_buf), n, "int2")
+                bcast_pl, _, _ = codec_encode(deq_up, None, "int2")
+                send_frame(
+                    srv_ctl,
+                    FT_BCAST_META,
+                    rnd,
+                    _json.dumps({"plen": len(bcast_pl), "bn_len": agg.fs.bn_numel * 4}).encode(),
+                )
+                bh = len(bcast_pl) // 2
+                send_frame(srv_d0, FT_BCAST_CHUNK, rnd, CHUNK_HDR.pack(0) + bcast_pl[:bh])
+                send_frame(srv_d1, FT_BCAST_CHUNK, rnd, CHUNK_HDR.pack(bh) + bcast_pl[bh:])
+                send_frame(srv_ctl, FT_BCAST_META, rnd, agg.bn.numpy().tobytes())
+                ft_ack, _, _ = recv_ctl(srv_ctl, time.monotonic() + 5.0)
+                assert ft_ack == FT_ACK_APPLIED
+
+        t_resp = threading.Thread(target=_root_responder_clean, daemon=True)
+        t_resp.start()
+        try:
+            g = torch.Generator().manual_seed(123)
+            # Round 1: non-zero regional progress -> int2 upload leaves non-zero ef_up
+            agg.anchor.add_(torch.randn(n, generator=g) * 0.05)
+            agg._samples = 32.0
+            agg._root_round(1, {"anchor_version": 0, "codec": "int2", "up_codec": "int2"})
+            assert agg.ef_up is not None
+            ef_r1 = agg.ef_up.clone()
+            assert float(ef_r1.abs().sum()) > 0.0
+
+            # Round 2: another update -> ef_up carries forward and updates residual
+            agg.anchor.add_(torch.randn(n, generator=g) * 0.05)
+            agg._samples = 32.0
+            agg._root_round(2, {"anchor_version": 1, "codec": "int2", "up_codec": "int2"})
+            assert not torch.equal(agg.ef_up, ef_r1)
+            assert float(agg.ef_up.abs().sum()) > 0.0
+            t_resp.join(5.0)
+        finally:
+            agg._close_root()
+            for s in (srv_ctl, srv_d0, srv_d1):
+                shutclose(s)
+
+        # Persistence restore with root_up_codec="int2" also preserves ef_up
+        path = tmp_path / "agg_int2.pt"
+        agg.agg_persist_path = str(path)
+        with agg.round_mutex:
+            agg._persist_tiers()
+        restored = RegionAggregator(
+            model_fn=TinyNet,
+            port=0,
+            expected=[],
+            region="x",
+            root_host="127.0.0.1",
+            root_port=0,
+            codec="int2",
+            persist_path=str(path),
+        )
+        assert restored.ef_up is not None
+        assert torch.equal(restored.ef_up, agg.ef_up)

@@ -98,3 +98,57 @@ def test_remote_dispatcher_typed_results_errors_and_pickle_opt_out():
         assert lenient.submit(_make_opaque).result(timeout=5.0).value.v == 3
     finally:
         sup.shutdown()
+
+
+def _describe_args(*args):
+    out = []
+    for a in args:
+        if hasattr(a, "dtype") and hasattr(a, "shape"):
+            out.append(("ndarray", str(a.dtype), tuple(a.shape), a.tolist()))
+        else:
+            out.append(("scalar", type(a).__name__, a))
+    return out
+
+
+def test_remote_dispatcher_preserves_dtypes_zero_d_and_positional_arg_order():
+    """Verify float64/int8/big-endian arrays are not silently mangled to uint8,
+    0-D scalar arrays keep shape=(), and mixed (scalar, array, ...) args keep
+    their exact positional order across the real QUIC wire."""
+    import numpy as np
+
+    from sakura.dispatch.remote import _array_to_tensor_dict
+    from sakura.dispatch.signing import KEY_ENV_VAR
+
+    # Direct packing refuses unsupported wire dtypes instead of silently falling back to U8.
+    for bad in (np.array([1.0, 2.0], dtype=np.float64), np.array([-1, 2], dtype=np.int8), np.array([1.0], dtype=">f4")):
+        with pytest.raises(ValueError, match="unsupported wire tensor"):
+            _array_to_tensor_dict(bad)
+
+    hmac_key = b"\x03" * 32
+    sup = sakura_wire.WorkerSupervisor(shutdown_timeout_s=5.0)
+    try:
+        uri, cert = spawn_worker(
+            sup,
+            cmd=[sys.executable, "-m", "sakura.worker", "--listen", "quic://127.0.0.1:0"],
+            env={KEY_ENV_VAR: hmac_key.hex()},
+        )
+        d = RemoteDispatcher(uri=uri, cert_der=cert, hmac_key=hmac_key, allow_pickle_results=False)
+        arr_f32 = np.array([[1.5, 2.5]], dtype=np.float32)
+        arr_f64 = np.array([1e-12, 3.141592653589793], dtype=np.float64)
+        arr_i8 = np.array([-128, -1, 127], dtype=np.int8)
+        arr_0d = np.array(7.25, dtype=np.float32)
+        arr_be = np.array([1.0, 2.0], dtype=">f4")
+
+        got = d.submit(_describe_args, "lead", arr_f32, 42, arr_f64, arr_0d, arr_i8, arr_be, "tail").result(timeout=5.0).value
+        assert got == [
+            ("scalar", "str", "lead"),
+            ("ndarray", "float32", (1, 2), [[1.5, 2.5]]),
+            ("scalar", "int", 42),
+            ("ndarray", "float64", (2,), [1e-12, 3.141592653589793]),
+            ("ndarray", "float32", (), 7.25),
+            ("ndarray", "int8", (3,), [-128, -1, 127]),
+            ("ndarray", ">f4", (2,), [1.0, 2.0]),
+            ("scalar", "str", "tail"),
+        ]
+    finally:
+        sup.shutdown()

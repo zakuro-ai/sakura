@@ -20,6 +20,7 @@ Data is synthetic (no dataset download) so the workload is hermetic and CI-safe;
 sizes are env-tunable (``SAKURA_ASR_*``) so the perf run can be scaled to balance
 train (GPU) against eval (CPU) on the target box.
 """
+
 from __future__ import annotations
 
 import os
@@ -51,8 +52,13 @@ EPOCHS = _env_int("SAKURA_ASR_EPOCHS", 8)
 class DeepSpeech2Lite(nn.Module):
     """Conv2d feature stack → BiGRU → linear classifier over characters."""
 
-    def __init__(self, n_feats: int = N_FEATS, n_classes: int = N_CLASSES,
-                 rnn_dim: int = RNN_DIM, n_rnn: int = N_RNN) -> None:
+    def __init__(
+        self,
+        n_feats: int = N_FEATS,
+        n_classes: int = N_CLASSES,
+        rnn_dim: int = RNN_DIM,
+        n_rnn: int = N_RNN,
+    ) -> None:
         super().__init__()
         self.conv = nn.Sequential(
             nn.Conv2d(1, 32, kernel_size=(11, 11), stride=(2, 2), padding=(5, 5)),
@@ -78,14 +84,17 @@ class DeepSpeech2Lite(nn.Module):
         x = x.permute(0, 3, 1, 2).reshape(b, t, c * f)  # (B, T', C*F)
         x, _ = self.rnn(x)  # (B, T', 2*rnn_dim)
         x = self.head(x)  # (B, T', n_classes)
-        return x.log_softmax(-1)
+        out: torch.Tensor = x.log_softmax(-1)
+        return out
 
 
 def make_model() -> DeepSpeech2Lite:
     return DeepSpeech2Lite()
 
 
-def _make_batches(n_batches: int, seed: int) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+def _make_batches(
+    n_batches: int, seed: int
+) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
     """Synthetic batches: (spectrograms, concatenated targets, target_lengths).
 
     Returns a list so loader iteration is GIL-cheap (matters for the async-eval
@@ -97,9 +106,12 @@ def _make_batches(n_batches: int, seed: int) -> list[tuple[torch.Tensor, torch.T
     for _ in range(n_batches):
         specs = torch.randn(BATCH, 1, N_FEATS, SEQ_T, generator=g)
         lens = torch.randint(8, 20, (BATCH,), generator=g)
-        targets = torch.cat([
-            torch.randint(1, N_CLASSES, (int(length),), generator=g) for length in lens
-        ])
+        targets = torch.cat(
+            [
+                torch.randint(1, N_CLASSES, (int(length),), generator=g)
+                for length in lens
+            ]
+        )
         batches.append((specs, targets, lens))
     return batches
 
@@ -142,17 +154,60 @@ def _greedy_decode(log_probs_row: torch.Tensor) -> list[int]:
     return out
 
 
+def _edit_distance(a: list[int], b: list[int]) -> int:
+    """Levenshtein distance over token-id sequences (Myers bit-parallel)."""
+    if a == b:
+        return 0
+    la, lb = len(a), len(b)
+    start = 0
+    limit = la if la < lb else lb
+    while start < limit and a[start] == b[start]:
+        start += 1
+    while la > start and lb > start and a[la - 1] == b[lb - 1]:
+        la -= 1
+        lb -= 1
+    if start == la:
+        return lb - start
+    if start == lb:
+        return la - start
+    a = a[start:la]
+    b = b[start:lb]
+    if len(a) > len(b):
+        a, b = b, a
+    m = len(b)
+    peq: dict[int, int] = {}
+    bit = 1
+    for ch in b:
+        peq[ch] = peq.get(ch, 0) | bit
+        bit <<= 1
+    peq_get = peq.get
+    mask = (1 << m) - 1
+    high_bit = 1 << (m - 1)
+    vp = mask
+    vn = 0
+    score = m
+    for ch in a:
+        eq = peq_get(ch, 0)
+        xv = eq | vn
+        xh = ((((eq & vp) + vp) ^ vp) | eq) & mask
+        ph = vn | (mask ^ (xh | vp))
+        mh = vp & xh
+        if ph & high_bit:
+            score += 1
+        elif mh & high_bit:
+            score -= 1
+        ph = ((ph << 1) | 1) & mask
+        mh = (mh << 1) & mask
+        vp = mh | (mask ^ (xv | ph))
+        vn = ph & xv
+    return score
+
+
 def _cer(ref: list[int], hyp: list[int]) -> float:
     """Character error rate = edit_distance(ref, hyp) / len(ref)."""
     if not ref:
         return 1.0 if hyp else 0.0
-    prev = list(range(len(hyp) + 1))
-    for i, r in enumerate(ref, 1):
-        cur = [i]
-        for j, h in enumerate(hyp, 1):
-            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (r != h)))
-        prev = cur
-    return prev[-1] / len(ref)
+    return _edit_distance(ref, hyp) / len(ref)
 
 
 def eval_fn(model: Any, val_loader: Any) -> dict[str, float]:
@@ -171,8 +226,14 @@ def eval_fn(model: Any, val_loader: Any) -> dict[str, float]:
             lp = log_probs.permute(1, 0, 2)
             input_lengths = torch.full((specs.size(0),), lp.size(0), dtype=torch.long)
             loss_sum += float(
-                F.ctc_loss(lp, targets.cpu(), input_lengths, target_lengths.cpu(),
-                           blank=0, zero_infinity=True)
+                F.ctc_loss(
+                    lp,
+                    targets.cpu(),
+                    input_lengths,
+                    target_lengths.cpu(),
+                    blank=0,
+                    zero_infinity=True,
+                )
             )
             n_batches += 1
             # split the concatenated targets back into per-utterance references
@@ -180,7 +241,7 @@ def eval_fn(model: Any, val_loader: Any) -> dict[str, float]:
             offset = 0
             tcpu = targets.cpu()
             for length in target_lengths.cpu().tolist():
-                refs.append(tcpu[offset:offset + length].tolist())
+                refs.append(tcpu[offset : offset + length].tolist())
                 offset += length
             log_probs_cpu = log_probs.cpu()
             for b in range(specs.size(0)):

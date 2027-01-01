@@ -298,3 +298,67 @@ def test_signed_pickle_result_is_unpickled_once_without_double_verification():
     aux = signing.sign(rc.PICKLE_MAGIC + cloudpickle.dumps(complex(1, 2)), key=KEY,
                        kind=signing.KIND_RESULT, bound_to=nonce)
     assert _WireFuture(_FakeNativeFuture(aux), request_nonce=nonce, hmac_key=KEY).result().value == 1 + 2j
+
+
+# --- command kinds -----------------------------------------------------------
+
+
+def test_a_command_is_bound_to_its_poll_and_no_dispatch_kind_crosses_over():
+    poll = signing.sign(b"poll", key=KEY, kind=signing.KIND_COMMAND_POLL, now=T0)
+    cmd = signing.sign(b"cmd", key=KEY, kind=signing.KIND_COMMAND, bound_to=signing.nonce_of(poll), now=T0)
+    assert _verify(cmd, _cache(), kind=signing.KIND_COMMAND, bound_to=signing.nonce_of(poll)) == b"cmd"
+    other_poll = signing.sign(b"poll", key=KEY, kind=signing.KIND_COMMAND_POLL, now=T0)
+    with pytest.raises(signing.SignatureError, match="different request"):
+        _verify(cmd, _cache(), kind=signing.KIND_COMMAND, bound_to=signing.nonce_of(other_poll))
+    # A command is not a result, a poll is not a request, and the reverse.
+    with pytest.raises(signing.SignatureError, match="kind"):
+        _verify(cmd, _cache(), kind=signing.KIND_RESULT, bound_to=signing.nonce_of(poll))
+    with pytest.raises(signing.SignatureError, match="kind"):
+        _verify(poll, _cache())
+    with pytest.raises(signing.SignatureError, match="kind"):
+        _verify(signing.sign(b"req", key=KEY, now=T0), _cache(), kind=signing.KIND_COMMAND_POLL)
+    with pytest.raises(ValueError):
+        signing.sign(b"cmd", key=KEY, kind=signing.KIND_COMMAND)
+    with pytest.raises(ValueError):
+        signing.sign(b"poll", key=KEY, kind=signing.KIND_COMMAND_POLL, bound_to=signing.nonce_of(poll))
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf"), -1.0])
+def test_replay_cache_rejects_non_finite_window_and_skew(bad):
+    with pytest.raises(ValueError):
+        signing.ReplayCache(window_s=bad)
+    with pytest.raises(ValueError):
+        signing.ReplayCache(max_skew_s=bad)
+
+
+def test_clock_skew_env_allows_zero_and_rejects_non_finite(monkeypatch):
+    monkeypatch.setattr(signing, "_default_cache", None)
+    monkeypatch.setenv(signing.SKEW_ENV_VAR, "0")
+    cache = signing.default_replay_cache()
+    assert cache.max_skew_s == 0.0
+    for bad in ("nan", "inf", "-1"):
+        monkeypatch.setattr(signing, "_default_cache", None)
+        monkeypatch.setenv(signing.SKEW_ENV_VAR, bad)
+        with pytest.raises(ValueError):
+            signing.default_replay_cache()
+
+
+def test_older_rejected_envelope_does_not_evict_newer_valid_entries():
+    cache = _cache(max_entries=3)
+    newer = [signing.sign(b"p", key=KEY, now=T0 + 10 + i) for i in range(3)]
+    for env in newer:
+        _verify(env, cache, now=T0 + 15)
+    assert len(cache) == 3
+
+    # Repeated older envelopes must be rejected without evicting any of the 3 newer entries
+    # or raising the floor above T0 + 10.
+    for k in range(5):
+        older = signing.sign(b"old", key=KEY, now=T0 + 5 + k * 0.1)
+        with pytest.raises(signing.SignatureError, match="older than the replay cache"):
+            _verify(older, cache, now=T0 + 15)
+    assert len(cache) == 3
+    # The oldest valid entry (T0+10) is STILL cached (so replaying it says "replayed", not overflow)
+    with pytest.raises(signing.SignatureError, match="replayed"):
+        _verify(newer[0], cache, now=T0 + 15)
+    # And an envelope at T0+10.5 (newer than T0+10) is STILL accepted!
+    _verify(signing.sign(b"ok", key=KEY, now=T0 + 10.5), cache, now=T0 + 15)

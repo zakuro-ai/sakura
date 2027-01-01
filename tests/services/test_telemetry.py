@@ -4,9 +4,11 @@ from __future__ import annotations
 import io
 import json
 
+import pytest
+
 from sakura.events import OnEpochEnd, OnTrainBegin
 from sakura.runtime import SakuraRuntime
-from sakura.services.telemetry import Telemetry
+from sakura.services.telemetry import Telemetry, percentile, summarize_eval
 
 
 class TestTelemetry:
@@ -69,3 +71,25 @@ class TestTelemetry:
         assert len(sink) == 1
         # epoch must still be there (it's an int)
         assert sink[0]["payload"]["epoch"] == 0
+
+    @pytest.mark.parametrize("bad_q", [-1.0, 100.1, float("nan"), float("inf"), float("-inf"), True])
+    def test_percentile_rejects_out_of_range_or_non_finite_q(self, bad_q):
+        with pytest.raises(ValueError, match="percentile q"):
+            percentile([1.0, 2.0, 3.0], bad_q)
+
+    def test_percentile_bounds_and_filters_nan(self):
+        assert percentile([], 50) is None
+        assert percentile([float("nan"), float("inf")], 95) is None
+        assert percentile([10.0, 20.0, 30.0], 0) == 10.0
+        assert percentile([10.0, 20.0, 30.0], 100) == 30.0
+        assert percentile([3.0, float("nan"), 1.0, float("inf"), 2.0], 50) == 2.0
+
+    def test_summarize_eval_guards_non_finite_wall_and_lags(self):
+        stats = summarize_eval([1.0, float("nan"), 3.0], busy_s=2.0, wall_s=-1.0)
+        assert stats["evals"] == 2
+        assert stats["lag_steps_median"] == 2.0
+        assert stats["lag_steps_p95"] == 3.0
+        assert stats["duty_cycle"] is None
+        assert summarize_eval([1.0], busy_s=1.0, wall_s=float("nan"))["duty_cycle"] is None
+        assert summarize_eval([1.0], busy_s=1.0, wall_s=float("inf"))["duty_cycle"] is None
+        assert summarize_eval([1.0], busy_s=float("nan"), wall_s=10.0)["duty_cycle"] is None

@@ -19,6 +19,7 @@ an "ok" verdict says nothing about them.
 
 from __future__ import annotations
 
+import math
 from typing import Any, Dict, Mapping, Optional
 
 # The fleet must add at least this much over its fastest member; below it the
@@ -42,7 +43,17 @@ def scope_advisory(
     the epoch check). Returns a JSON-able dict whose ``verdict`` is ``warn``
     (a check failed), ``ok`` (both checks ran and passed) or ``unchecked``
     (not enough inputs to run every check)."""
-    rates = {w: float(r) for w, r in rates.items() if r and r > 0}
+    clean_rates: Dict[str, float] = {}
+    for w, r in rates.items():
+        if isinstance(r, bool):
+            continue
+        try:
+            rf = float(r)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(rf) and rf > 0:
+            clean_rates[w] = rf
+    rates = clean_rates
     adv: Dict[str, Any] = {
         "verdict": "unchecked",
         "reasons": [],
@@ -71,7 +82,12 @@ def scope_advisory(
             f"fleet adds only {100 * (speedup - 1):.0f}% over its fastest worker "
             f"{fastest!r} (< {100 * (MIN_FLEET_SPEEDUP - 1):.0f}%)"
         )
-    if dataset_size and dataset_size > 0:
+    if (
+        dataset_size is not None
+        and not isinstance(dataset_size, bool)
+        and math.isfinite(dataset_size)
+        and dataset_size > 0
+    ):
         t_ep = dataset_size / r_max
         adv["solo_epoch_s"] = round(t_ep, 1)
         if t_ep < MIN_SOLO_EPOCH_S:
