@@ -216,7 +216,7 @@ def _pack_crumbs(q: torch.Tensor) -> bytes:
 
 def _unpack_crumbs(buf: "bytes | bytearray", count: int) -> npt.NDArray[np.int8]:
     packed = np.frombuffer(buf, dtype=np.uint8)
-    u = np.empty(packed.size * 4, dtype=np.uint8)
+    u: npt.NDArray[np.uint8] = np.empty(packed.size * 4, dtype=np.uint8)
     u[0::4] = packed & 0x03
     u[1::4] = (packed >> 2) & 0x03
     u[2::4] = (packed >> 4) & 0x03

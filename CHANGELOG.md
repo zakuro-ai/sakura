@@ -1,5 +1,43 @@
 # Changelog
 
+## 1.3.0
+
+### Fixed
+
+- `AsyncCheckpoint`: failed checkpoint writes no longer count toward `keep`, no
+  longer evict the last recoverable checkpoints, and no longer poison
+  `every="best"` tracking. Default writers (`torch` and `safetensors`) now
+  stage into a temporary directory beside the destination, publish atomically
+  via `os.replace`, and clean up automatically on failure. Rotation now evicts
+  by epoch (or best metric for `every="best"`) rather than completion order,
+  and failed writes are recorded in `history` with `failed=True` and `reason`
+  (#148; thanks to @Atong18 for the detailed report and #149).
+- `AsyncCheckpoint`: ignore non-finite (`NaN`/`Inf`) and boolean metric values
+  in `every="best"` mode; fix `every="best"` precedence over `every_seconds`.
+- `ActivationCheckpoint`, `MixedPrecision`, `Compile`, and `ZeRO1`: guard
+  boolean `selective` values, gate `fp16`/`GradScaler` on CUDA devices,
+  preserve chained `forward` wrappers, and coalesce ZeRO-1 parameter
+  broadcasts.
+
+### Added
+
+- `AsyncCheckpoint`: `format="safetensors"` writer, `TRAIN_END_MARKER`
+  (`.sakura-train-end.json`) written on rank 0 after draining at training end,
+  runtime snapshot sharing (`state_provider=None`), and
+  `AsyncCheckpoint(every="best", source="async_eval")` for saving the exact
+  pinned snapshot scored by `AsyncEval`.
+- `CheckpointWatcher` (`sakura.eval_watch` / `sakura-eval-watch`): evaluate
+  complete checkpoints from disk in a separate process during or after a run.
+- Runtime snapshots (`sakura.snapshot`), reactive controllers
+  (`sakura.controllers`: `EarlyStopping`, `PlateauLR`, `BestCheckpoint`,
+  `LRSchedule`, `CheckpointOnCommand`), live command queues and multi-rank
+  command broadcast (`sakura.commands`, `sakura.remote_commands`,
+  `SakuraRuntime(broadcast_commands=True)`), and
+  `sakura.data_mix.ReweightableSampler`.
+- `AsyncEval` resilience: `WorkerLostError` resends, `eval_timeout_s`,
+  `OnEvalDegraded` degraded modes (`continue`, `sync`, `pause_controllers`),
+  and persistent model slots.
+
 ## 1.0.0
 
 v1.0 is a ground-up rewrite and a clean break from v0.1.x. Every public class
