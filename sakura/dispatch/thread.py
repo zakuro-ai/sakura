@@ -52,7 +52,11 @@ class _ThreadFuture(Future):
         if self._deadline is not None:
             remaining = max(0.0, self._deadline - time.perf_counter())
             eff_timeout = remaining if eff_timeout is None else min(eff_timeout, remaining)
-        value, t_done = self._fut.result(timeout=eff_timeout)
+        try:
+            value, t_done = self._fut.result(timeout=eff_timeout)
+        except concurrent.futures.TimeoutError as exc:
+            # Python 3.10's concurrent.futures.TimeoutError does not subclass builtin TimeoutError.
+            raise TimeoutError("ThreadDispatcher future timed out") from exc
         elapsed_us = max(0, (t_done - self._t_submit) // 1000)
         return Result(value=value, elapsed_us=elapsed_us)
 
